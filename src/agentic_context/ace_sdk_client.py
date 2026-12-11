@@ -2,7 +2,7 @@
 # All rights reserved.
 # For full license text, see the LICENSE.txt file
 
-"""AgentContextClient — adapter-free Beacon client (Design.md §8).
+"""AgentContextClient — adapter-free Beacon client (DESIGN.md §8).
 
 Lifecycle: ``start_conversation``, ``ingest_customer_message``,
 ``ingest_agent_message``. Mid-turn tools: ``ace_get_context``,
@@ -196,7 +196,7 @@ def _coerce_pack_version(value: Any) -> int | None:
 
 
 class AgentContextClient:
-    """Adapter-free Beacon client (Design.md §8).
+    """Adapter-free Beacon client (DESIGN.md §8).
 
     Lifecycle: :meth:`start_conversation`, :meth:`ingest_customer_message`,
     :meth:`ingest_agent_message`. Mid-turn tools: ``ace_get_context``,
@@ -931,7 +931,7 @@ class AgentContextClient:
                 "conversation_id": conversation_id,
                 "context_pack_id": pid,
                 "message": (
-                    "Context pack retrieval is a preview capability and is not "
+                    "Context pack retrieval is not "
                     "available in this environment yet. Fall back to the context "
                     "you already have."
                 ),

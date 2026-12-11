@@ -1,19 +1,32 @@
 # agent-context-sdk
 
-Give your AI agent cross-session memory backed by Salesforce Data Cloud.
+Give your AI agent the customer's context in every conversation, backed by
+Salesforce Data Cloud: facts, preferences, past conversations, memories and
+structured data your org publishes.
 
-`agent-context-sdk` connects an agent you already run to the Salesforce
-Context Service (Beacon). It does two things:
+The SDK connects an agent you already run to Beacon, the Salesforce Data Cloud
+service that stores agent conversations and serves customer context. It does
+two things:
 
-- **Ingests** each conversation turn — user messages, agent responses,
-  reasoning, tool calls and results — so the service can build up context.
-- **Recalls** that context on later turns and sessions, injecting it into the
-  agent's prompt and exposing it as tools (`recall_customer_context`,
-  context packs).
+- **Ingests** every conversation turn into Beacon, in the background, without
+  slowing the agent down.
+- **Recalls** the customer's context in later turns and conversations. It adds
+  the context to the agent's prompt and gives the model tools to fetch more
+  (`recall_customer_context`, and context packs for structured data).
 
-It ships with adapters for **LangGraph**, the **Claude Agent SDK**,
-**Google ADK**, the **OpenAI Agents SDK** and **Microsoft Foundry**, all in
-one package.
+## Supported frameworks
+
+All five adapters ship in this one package.
+
+| Framework | Adapter | Guide |
+|---|---|---|
+| Claude Agent SDK | `ClaudeAdapter` | [claude-agent-sdk.md](https://github.com/salesforce-misc/agent-context-sdk/blob/main/docs/adapters/claude-agent-sdk.md) |
+| LangGraph | `LangGraphAdapter` | [langgraph.md](https://github.com/salesforce-misc/agent-context-sdk/blob/main/docs/adapters/langgraph.md) |
+| Google ADK | `GoogleAdkAdapter` | [google-adk.md](https://github.com/salesforce-misc/agent-context-sdk/blob/main/docs/adapters/google-adk.md) |
+| OpenAI Agents SDK | `OpenAIAdapter` | [openai-agents.md](https://github.com/salesforce-misc/agent-context-sdk/blob/main/docs/adapters/openai-agents.md) |
+| Microsoft Foundry | `FoundryAdapter` | [microsoft-foundry.md](https://github.com/salesforce-misc/agent-context-sdk/blob/main/docs/adapters/microsoft-foundry.md) |
+
+Running something else, or can't use SDK? Use [`AgentContextClient`](#any-other-runtime-agentcontextclient).
 
 ## Install
 
@@ -21,104 +34,104 @@ one package.
 pip install agent-context-sdk
 ```
 
-Requires Python 3.10+. All five adapters are included. The framework SDKs
-themselves (`langgraph`, `claude-agent-sdk`, `google-adk`, `openai-agents`,
-`agent-framework-foundry`) are **not** bundled — you already run the one your
-agent uses. If it's missing, the adapter tells you exactly which package to
-install.
+Requires Python 3.10+. The agent frameworks themselves are not bundled.
+Install the one your agent runs on, for example `pip install claude-agent-sdk`.
+If it's missing, the adapter's error names the package to install.
 
 ## Quick start
 
-**1. Authenticate** with a Salesforce Connected App. For an end user signing
-in from a local tool:
+This example uses the Claude Agent SDK and a `ContextAuth`, which lets your
+backend act for one of your customers. Set `SF_PRIVATE_KEY_FILE`,
+`SF_CONSUMER_KEY`, `SF_INTEGRATION_USER` and `SF_LOGIN_HOST` to your Connected
+App's settings first
+([setup](https://github.com/salesforce-misc/agent-context-sdk/blob/main/docs/AUTH.md#3-contextauth-connected-app-acting-for-your-customers)).
 
 ```python
-from agentic_context import UserContextAuth
+import asyncio
+import os
+from pathlib import Path
 
-auth = UserContextAuth.login(
-    consumer_key="3MVG...",            # Connected App consumer key
-    login_url="login.salesforce.com",  # login host, no scheme
-    aid="your_agent_id",               # agent id registered with the Context Service
-)
-```
-
-For a backend acting for your customers, build one `ContextAuth` (JWT bearer)
-per end user with `aid=` and `xid=` (the owner is `xid`) and pass it the same
-way — see the [Quickstart](https://github.com/salesforce-misc/agent-context-sdk/blob/main/docs/QUICKSTART.md#credentials).
-Adapters take no credentials; every call gets `auth=`, and you
-`await adapter.release(auth)` when that user is done.
-
-**2. Wrap your agent** with its adapter. For example, the Claude Agent SDK:
-
-```python
 from claude_agent_sdk import ClaudeAgentOptions, query
-from agentic_context import ClaudeAdapter
+from agentic_context import ClaudeAdapter, ContextAuth
 
-adapter = ClaudeAdapter(agent_id="your_agent_id")  # one adapter, shared by every user
+AGENT_ID = "support-bot"   # the agent id registered for your org
 
-options = adapter.apply_to(
-    ClaudeAgentOptions(model="<claude-model>"), session_id="ses-123", auth=auth,
+auth = ContextAuth(
+    private_key=Path(os.environ["SF_PRIVATE_KEY_FILE"]).read_text(),
+    consumer_key=os.environ["SF_CONSUMER_KEY"],
+    subject=os.environ["SF_INTEGRATION_USER"],   # the Connected App's integration user
+    login_url=os.environ["SF_LOGIN_HOST"],       # e.g. acme.my.salesforce.com
+    aid=AGENT_ID,
+    xid="customerId-123",                        # your customerId; owns the context
 )
-async for message in query(prompt="Hi, I need help with my order", options=options):
-    ...
+adapter = ClaudeAdapter(agent_id=AGENT_ID)       # one per app, shared by every customer
+
+
+async def main() -> None:
+    options = adapter.apply_to(
+        ClaudeAgentOptions(model="claude-sonnet-4-5", system_prompt="You are a helpful support agent."),
+        session_id="ses-1",
+        auth=auth,
+    )
+    try:
+        async for message in query(prompt="Where is order A-1001?", options=options):
+            if getattr(message, "result", None):
+                print(message.result)
+    finally:
+        await adapter.close()   # waits for pending ingests
+
+
+asyncio.run(main())
 ```
 
-Every turn is now ingested, and prior context is recalled automatically. The
-other adapters follow the same pattern:
+The turn is ingested, and the next conversation for `customerId-123` starts with
+that customer's context, including this conversation. Adapters hold no credentials: you pass the
+user's auth on each call, so one adapter serves every customer.
 
-```python
-from agentic_context import (
-    ClaudeAdapter, GoogleAdkAdapter, LangGraphAdapter, FoundryAdapter, OpenAIAdapter,
-)
-```
+For Salesforce users who sign in to your app, use `UserContextAuth` instead.
+The [Quickstart](https://github.com/salesforce-misc/agent-context-sdk/blob/main/docs/QUICKSTART.md)
+covers both auth types and has a complete script for each framework.
 
-Imports are lazy — importing one adapter only loads that framework's SDK.
+## Any other runtime: `AgentContextClient`
 
-## AgentContextClient (preview)
-
-If you don't use one of the supported frameworks, `AgentContextClient` gives
-your own agent loop the same ingest and recall without an adapter. Your code
-opens the conversation and ingests each message; the model gets two mid-turn
-tools (`ace_get_context`, `ace_get_context_pack`) via `tool_specs()` /
-`call_tool()`. It is a preview API and not semver-committed — see the
+If your agent doesn't run on one of the five frameworks, `AgentContextClient`
+gives your own agent loop the same ingest and recall. Your code opens the
+conversation and ingests each message, and the model gets two tools
+(`ace_get_context`, `ace_get_context_pack`) from `tool_specs()` and
+`call_tool()`. See the
 [AgentContextClient guide](https://github.com/salesforce-misc/agent-context-sdk/blob/main/docs/AGENT_CONTEXT_CLIENT.md).
 
 ## Documentation
 
 | Guide | What's in it |
 |---|---|
-| [Quickstart](https://github.com/salesforce-misc/agent-context-sdk/blob/main/docs/QUICKSTART.md) | Credentials and per-framework wiring for all five adapters |
-| [Developer guide](https://github.com/salesforce-misc/agent-context-sdk/blob/main/docs/DEVELOPER_GUIDE.md) | Full per-adapter guide: prerequisites, constructors, troubleshooting |
-| [Advanced](https://github.com/salesforce-misc/agent-context-sdk/blob/main/docs/ADVANCED.md) | Backend-hosted login, token storage, service accounts, per-call auth rules |
-| [AgentContextClient](https://github.com/salesforce-misc/agent-context-sdk/blob/main/docs/AGENT_CONTEXT_CLIENT.md) | Adapter-free client for custom agent loops (preview) |
-| [Examples](https://github.com/salesforce-misc/agent-context-sdk/tree/main/examples) | Runnable demos |
+| [Quickstart](https://github.com/salesforce-misc/agent-context-sdk/blob/main/docs/QUICKSTART.md) | Start here: credentials and a complete script for every framework |
+| [Developer guide](https://github.com/salesforce-misc/agent-context-sdk/blob/main/docs/DEVELOPER_GUIDE.md) | How the SDK fits together, lifecycle and context modes, with links to each framework guide |
+| [Authentication](https://github.com/salesforce-misc/agent-context-sdk/blob/main/docs/AUTH.md) | `ContextAuth` and `UserContextAuth` setup, web sign-in, token stores |
+| [Examples](https://github.com/salesforce-misc/agent-context-sdk/tree/main/examples) | Runnable demos for various use cases |
+| [AgentContextClient](https://github.com/salesforce-misc/agent-context-sdk/blob/main/docs/AGENT_CONTEXT_CLIENT.md) | Adapter-free client for custom agent loops |
+| [API reference](https://github.com/salesforce-misc/agent-context-sdk/blob/main/docs/API_REFERENCE.md) | Every parameter and method, limits and troubleshooting |
 | [Changelog](https://github.com/salesforce-misc/agent-context-sdk/blob/main/CHANGELOG.md) | Release notes |
 
 ## How it works
 
 ```
-┌─────────────────────────────────────────────┐
-│         Framework adapter layer             │
-│ LangGraph / Claude / ADK / OpenAI / Foundry │
-│  Turns agent events into Record objects     │
-└────────────────────┬────────────────────────┘
-                     │ list[Record]
-                     ▼
-┌─────────────────────────────────────────────┐
-│    SessionManager / AsyncSessionManager     │
-│  Creates the conversation + session lazily  │
-│  Retries transient failures                 │
-│  Async path never blocks the agent          │
-└────────────────────┬────────────────────────┘
-                     │ HTTPS
-                     ▼
-┌─────────────────────────────────────────────┐
-│              Context Service                │
-└─────────────────────────────────────────────┘
+            each turn, in the background
+Your agent ──► Adapter ─────────────────────────────► Beacon
+                  ▲                                     │
+                  └─────────────────────────────────────┘
+                      customer context, for the prompt
+                      and the model's tools
 ```
 
-Each `Record` carries a stable local `event_id` (for logs and callbacks). It
-is not sent to the service, so re-sending a turn writes duplicate entries.
+1. You pass the customer's auth with each call. It decides whose context is
+   read and written.
+2. When a conversation opens, the adapter adds the customer's context to the
+   prompt and gives the model tools to fetch more.
+3. After each turn, the adapter sends the turn to Beacon in the background.
+   Failed sends are retried.
+
+Resending a turn writes it again: nothing is deduplicated.
 
 ## Development
 
@@ -130,9 +143,9 @@ ruff check src tests        # lint
 mypy src/agentic_context    # type-check
 ```
 
-Layout: the core lives in `src/agentic_context/`; each adapter lives in
-`adapters/<fw>/src/` and is built into the same wheel. For adapter design
-rules, see [docs/Design.md](https://github.com/salesforce-misc/agent-context-sdk/blob/main/docs/Design.md).
+The core lives in `src/agentic_context/`. Each adapter lives in
+`adapters/<fw>/src/` and is built into the same wheel. Design notes:
+[docs/DESIGN.md](https://github.com/salesforce-misc/agent-context-sdk/blob/main/docs/DESIGN.md).
 
 ## Support
 
@@ -148,5 +161,5 @@ Do not report security issues in GitHub Issues. See
 
 ## License
 
-Licensed under the Salesforce Public Code License — see
+Licensed under the Salesforce Public Code License. See
 [LICENSE.txt](https://github.com/salesforce-misc/agent-context-sdk/blob/main/LICENSE.txt).

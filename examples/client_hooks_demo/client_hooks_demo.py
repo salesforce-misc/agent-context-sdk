@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AgentContextClient via hooks + MCP tools (Design.md §8).
+"""AgentContextClient via hooks + MCP tools (DESIGN.md §8).
 
 One of two AgentContextClient demos: lifecycle in hooks, mid-turn via MCP
 call_tool. This demo uses Claude Agent SDK; see client_direct_demo for

@@ -5,6 +5,53 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed — AgentContextClient is stable
+- `AgentContextClient` is now part of the semver-committed public surface. It
+  was preview in 0.7.0. `allocate_session_id` stays preview.
+
+### Changed — context packs are no longer preview
+- The context pack tool's `not_ready` message no longer calls retrieval a
+  preview capability. It now reads "Context pack retrieval is not available in
+  this environment yet. Fall back to the context you already have." The status
+  and fields are unchanged.
+
+### Docs — developer guide restructure
+- `docs/DEVELOPER_GUIDE.md` is now a short hub: what the SDK does, which auth
+  to pick, a framework table linking to each guide, the five-step pattern,
+  lifecycle rules, context modes, context packs, troubleshooting and an adapter
+  comparison.
+- New per-framework guides in `docs/adapters/` (`claude-agent-sdk.md`,
+  `langgraph.md`, `google-adk.md`, `openai-agents.md`, `microsoft-foundry.md`):
+  steps 1–5, a complete example, options, variations, gotchas and a go-live
+  checklist each.
+- New `docs/AUTH.md` covering `ContextAuth` and `UserContextAuth` end to end:
+  Connected App / ECA setup, local and backend-hosted login, token stores,
+  `ReauthRequired`, and lifecycle.
+- Removed `docs/LANGGRAPH_LLD.md`, an internal low-level design that was
+  superseded by the shipped code; `docs/DESIGN.md` is the current reference.
+- Removed `docs/ADVANCED.md`, an older copy of what is now
+  `docs/API_REFERENCE.md`. Auth content lives in `docs/AUTH.md`.
+- Removed `docs/Lifecycle-Design.md`, `docs/Resilient-Delivery-Plan.md` and
+  `docs/Retrieval-Design.md`, internal design notes for features that have
+  shipped. Their key decisions are summarized in `docs/DESIGN.md`.
+- Folded `docs/API_LIMITS.md` into `docs/API_REFERENCE.md` §2.8 (Limits and
+  delivery) and fixed its `IngestionCallbacks` example, which can't be
+  constructed with keyword arguments.
+- `docs/API_REFERENCE.md` is now a pure reference: each adapter has the same
+  sections (constructor, methods, tools, adapter features, gotchas), shared
+  auth, lifecycle and context-pack rules are stated once, and troubleshooting
+  is keyed by error-message text. Walkthroughs and examples moved to the
+  per-framework guides.
+- Renamed `docs/Design.md` to `docs/DESIGN.md` to match the other doc names.
+- The guides and reference say "context" where they meant the customer's
+  context ("Memory modes" is now "Context modes", after `context_mode`). The
+  PyPI description no longer uses the internal service name.
+- `README.md` rewritten: a supported-frameworks table, a complete quick-start
+  script, "context" rather than "memory" wording, and relative links.
+- `docs/QUICKSTART.md` examples are self-contained: a shared `my_auth.py`
+  (with `ContextAuth` or `UserContextAuth`), a complete script per framework,
+  and a complete `AgentContextClient` example for other runtimes.
+
 ### Changed — one adapter, per-call auth for every user (breaking)
 - **No credentials on any adapter constructor.** Claude, OpenAI, LangGraph,
   Foundry and Google ADK are built from agent settings only, e.g.
@@ -62,7 +109,7 @@ follows [Semantic Versioning](https://semver.org/).
   agent and session. The recall and pack tools only work inside `stream()`.
 - `close_sync()` on an async adapter raises `RuntimeError` (it used to leak
   the clients).
-- `AgentContextClient.authenticate` (preview) takes the owner from `xid`,
+- `AgentContextClient.authenticate` takes the owner from `xid`,
   then `user_id` (an `owner_id=` must match), then `owner_id`.
 - LangGraph: `release(auth)` keeps its sessions' owners (only `end_session`
   frees a session id for another owner), as in the other adapters.

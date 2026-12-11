@@ -11,8 +11,8 @@
 
 1. [Overview](#1-overview)
 2. [Core SDK Design](#2-core-sdk-design)
-3. [Retrieval Client Design](#3-retrieval-client-design) *(separate doc)*
-4. [Eager Lifecycle Design](#4-eager-lifecycle-design) *(separate doc)*
+3. [Retrieval Client Design](#3-retrieval-client-design)
+4. [Eager Lifecycle Design](#4-eager-lifecycle-design)
 5. [Claude Agent SDK Adapter Design](#5-claude-agent-sdk-adapter-design)
 6. [LangGraph Adapter Design](#6-langgraph-adapter-design)
 7. [Google ADK Adapter Design](#7-google-adk-adapter-design)
@@ -234,13 +234,13 @@ The core SDK provides **two parallel transport stacks** — sync and async — s
 
 | Adapter | Stack | Why |
 |---------|-------|-----|
-| **Claude Agent SDK** | Async (`AsyncSessionManager` + `AsyncIngestionClient`) | Non-blocking delivery ensures next turn starts faster. See [Resilient Delivery Plan §4](./Resilient-Delivery-Plan.md#4-which-adapter-uses-which). |
+| **Claude Agent SDK** | Async (`AsyncSessionManager` + `AsyncIngestionClient`) | Non-blocking delivery ensures next turn starts faster. |
 | **LangGraph** (streaming, per-turn pattern) | Async (`AsyncSessionManager` + `AsyncIngestionClient`) | `astream_events` is async generator. Blocking inside it starves the event loop. |
 | **LangGraph** (snapshot, end-of-session pattern) | Sync (`SessionManager` + `IngestionClient`) | Snapshot is a one-shot batch. No event loop needed. Blocking is acceptable. |
 | **Google ADK** | Async (`AsyncSessionManager` + `AsyncIngestionClient`) | `Runner.run_async()` drives the event loop. Callbacks fire inside it — blocking HTTP stalls the agent. |
 | **Test scripts** | Sync (`SessionManager` + `IngestionClient`) | Blocking is fine for tests. Simple to assert results immediately. |
 
-> **Note:** All production adapters use `AsyncSessionManager` for non-blocking delivery. See [Resilient Delivery Plan](./Resilient-Delivery-Plan.md) for the full production-readiness specification including retries, callbacks, and error classification.
+> **Note:** All production adapters use `AsyncSessionManager` for non-blocking delivery. Retries: 3 retries (4 attempts) with full-jitter exponential backoff, capped at 30 s, on HTTP 408/429/500/502/503/504, `ConnectionError` and `TimeoutError`; other statuses fail after one attempt. The policy lives in `src/agentic_context/_retry.py` and is not configurable.
 
 The two stacks share:
 - Same lifecycle state machine (`Configured → Lifecycled → Closed`)
@@ -586,7 +586,7 @@ mgr.ingest(records)   # Blocking. Retries transient failures automatically.
 mgr.close()           # Local cleanup. Idempotent. No close_session to Beacon.
 ```
 
-> **Full implementation:** See [Resilient Delivery Plan §3.1](./Resilient-Delivery-Plan.md#31-sessionmanager--sync-blocking-with-retries) and source at `src/agentic_context/session.py`.
+> **Implementation:** `src/agentic_context/session.py`.
 
 #### 2.4.2 AsyncSessionManager (Async, Non-Blocking)
 
@@ -611,7 +611,7 @@ await mgr.ingest(records)  # Non-blocking. Returns immediately. Delivery in back
 await mgr.close()          # Flush pending tasks. Local cleanup only. Must call on shutdown.
 ```
 
-> **Full implementation:** See [Resilient Delivery Plan §3.2](./Resilient-Delivery-Plan.md#32-asyncsessionmanager--async-non-blocking-with-retries) for code, and [§5](./Resilient-Delivery-Plan.md#5-execution-flow-how-non-blocking-works) for the step-by-step execution flow diagrams including retry behavior.
+> **Implementation:** `src/agentic_context/session.py`. The step-by-step async flow is in §2.4.6.
 
 #### 2.4.3 Caller Patterns (Replaces "Delivery Modes")
 
@@ -660,11 +660,11 @@ The manager is stateless and dumb. The adapter is smart about timing.
 - **Does not generate ids.** Caller-supplied; defaults documented above.
 - **Does not import any framework.** Stays in core; consumes only `Record`.
 
-> **Note:** Retry logic and non-blocking delivery have been added as a production-readiness enhancement. See [Resilient Delivery Plan](./Resilient-Delivery-Plan.md) for the full specification of internal retries, optional callbacks, and AsyncSessionManager's non-blocking `asyncio.create_task` delivery model.
+> **Note:** Retries: 3 retries (4 attempts) with full-jitter exponential backoff, capped at 30 s, on HTTP 408/429/500/502/503/504, `ConnectionError` and `TimeoutError`; other statuses fail after one attempt. The policy lives in `src/agentic_context/_retry.py` and is not configurable. `AsyncSessionManager.ingest()` schedules delivery with `asyncio.create_task` and returns immediately; `close()` drains pending tasks with a 30 s budget, then cancels the rest.
 
 #### 2.4.6 Async Flow Diagram (Non-Blocking — Production Implementation)
 
-> **Updated:** The async flow is now fully non-blocking via `asyncio.create_task()`. See [Resilient Delivery Plan §5](./Resilient-Delivery-Plan.md#5-execution-flow-how-non-blocking-works) for detailed step-by-step diagrams and retry flow.
+> The async flow is fully non-blocking via `asyncio.create_task()`.
 
 ```
 Async adapter yields record per turn
@@ -744,7 +744,7 @@ __all__ = [
 ]
 ```
 
-> See [Resilient Delivery Plan §6](./Resilient-Delivery-Plan.md#6-callbacks-optional-observability-hooks) for the `IngestionCallbacks` protocol specification and usage examples.
+> `IngestionCallbacks` (`src/agentic_context/callbacks.py`) is an optional protocol with `on_success(records, status_code)`, `on_retry(records, error, attempt, delay)` and `on_error(records, error, attempts)`. Callbacks are best-effort; the SDK swallows their exceptions.
 
 ### 2.6 Core SDK File Layout (After Changes)
 
@@ -760,13 +760,9 @@ src/agentic_context/
 └── ship.py              # Deprecated: logic now lives in adapter.close()
 ```
 
-> See [Resilient Delivery Plan §10](./Resilient-Delivery-Plan.md#10-file-changes) for details on the resilient delivery additions.
-
 ## 3. Retrieval Client Design
 
-The read-side API (GET operations) is documented in a dedicated design document:
-
-**→ [Retrieval-Design.md](./Retrieval-Design.md)**
+The read-side API (GET operations):
 
 ### Summary
 
@@ -778,20 +774,18 @@ The read-side API (GET operations) is documented in a dedicated design document:
 | 409 handling | `_ensure_lifecycle` treats HTTP 409 as success to prevent permanent wedging |
 
 Key design decisions:
-- **Separate class** from `IngestionClient` — different header patterns (§3.1 of Retrieval-Design.md)
+- **Separate class** from `IngestionClient` — different header patterns
 - **Best-effort retrieval** — retrieval failure ≠ agent failure; returns `None`/`[]` on error
 - **No retries on retrieval** — user-facing latency path; better to proceed without context
 - **Normalization at HTTP boundary** — `list_sessions` always returns `list[dict]` regardless of API response shape
 
-Added in **v0.4.0**. See [Retrieval-Design.md](./Retrieval-Design.md) for full API reference, header patterns, and usage examples.
+Added in **v0.4.0**. Source: `src/agentic_context/retrieval.py`.
 
 ---
 
 ## 4. Eager Lifecycle Design
 
-The SessionManager's eager lifecycle method is documented in a dedicated design document:
-
-**→ [Lifecycle-Design.md](./Lifecycle-Design.md)**
+The SessionManager's eager lifecycle method:
 
 ### Summary
 
@@ -807,7 +801,7 @@ Key design decisions:
 - **409 = success** — idempotent, safe to retry on network timeout. Enables "returning user" pattern.
 - **Lock-protected (async)** — prevents races with concurrent `ingest()` calls
 
-Updated in **v0.6.0** to unified conversation-session model. See [Lifecycle-Design.md](./Lifecycle-Design.md) for full API reference, usage examples, and interaction with lazy lifecycle.
+Updated in **v0.6.0** to the unified conversation-session model. Source: `src/agentic_context/session.py`.
 
 ---
 
@@ -817,7 +811,7 @@ The Claude Agent SDK adapter (`adapters/claude/src/agentic_context_claude/`) is 
 
 The adapter package depends on `agentic_context` (core) and integrates with the Claude Agent SDK hook system. `claude_agent_sdk` itself is an **optional peer dependency** — lazy-imported only inside `hooks()`, so every other method works without it. No minimum SDK version is pinned; only the documented hook API (`UserPromptSubmit`, `Stop`) is used.
 
-**Version:** 0.4.0 (one-instance-many-sessions, lazy lifecycle, hooks-first, optional HTTP observability); per-call auth since the one-adapter redesign (no credentials on the constructor — see [ADVANCED.md §2](ADVANCED.md#per-call-auth-the-rules))
+**Version:** 0.4.0 (one-instance-many-sessions, lazy lifecycle, hooks-first, optional HTTP observability); per-call auth since the one-adapter redesign (no credentials on the constructor — see [AUTH.md](AUTH.md#6-lifecycle-rules))
 
 > **What changed since 0.2.0** — The adapter no longer binds a single conversation/session at construction, and the old `delivery_mode` / `conversation_id` / `session_id` constructor args and the `start_new_session()` method are **gone**. One adapter now owns a `dict[session_id → SessionManager]` cache, every operation takes an explicit `session_id`, lifecycle is lazy (created on first ingest), and `hooks()` is the canonical integration. The old "method-binding" sync/async pattern is replaced — see §5.5.
 
@@ -2298,7 +2292,7 @@ The translation table in §4.4 is a stable contract: as long as `BaseMessage.typ
 
 > **Superseded: streaming ingest.** This section predates the shipped design. Where it gates `_ToolCaptureHandler` on hooks, ingests `user_message` before the graph runs, or ingests tool records fire-and-forget via `_schedule_ingest` / `_safe_ingest`, the shipped behaviour is §4.6 + §4.8: the handler is always registered, and every record of a turn is ingested as one batch when the turn ends, raises, or is closed early.
 
-This section documents the design for emitting `tool_call`, `tool_result`, and `agent_reasoning` records to Beacon. **Today, the adapter only emits `user_message` and `agent_response` records** — tool invocations and the agent's intermediate reasoning are observed via hooks but never become `Record`s. Beacon's wire format (Design.md §1.3) supports all five entry types; this section closes the gap on the producer side.
+This section documents the design for emitting `tool_call`, `tool_result`, and `agent_reasoning` records to Beacon. **Today, the adapter only emits `user_message` and `agent_response` records** — tool invocations and the agent's intermediate reasoning are observed via hooks but never become `Record`s. Beacon's wire format (DESIGN.md §1.3) supports all five entry types; this section closes the gap on the producer side.
 
 The implementation breaks into four pieces, designed to be done together. **`Record` does not change** — every new record fits the existing schema by populating `metadata` differently.
 
@@ -2623,7 +2617,7 @@ If the answer is no, Piece 1 has to serialize ingestion through a queue (much bi
 
 **Concern 4 — Scope creep into broader tracing.**
 
-Once we ingest `agent_reasoning`, the natural next ask is `agent_planning`, `agent_self_correction`, `agent_subgraph_invocation`, etc. Each is a real concept in agentic systems. **The adapter ships exactly the five entry types Beacon's wire format supports today** (Design.md §1.3): `user_message`, `agent_response`, `agent_reasoning`, `tool_call`, `tool_result`. Anything beyond that requires a Beacon API update first.
+Once we ingest `agent_reasoning`, the natural next ask is `agent_planning`, `agent_self_correction`, `agent_subgraph_invocation`, etc. Each is a real concept in agentic systems. **The adapter ships exactly the five entry types Beacon's wire format supports today** (DESIGN.md §1.3): `user_message`, `agent_response`, `agent_reasoning`, `tool_call`, `tool_result`. Anything beyond that requires a Beacon API update first.
 
 **Concern 5 — Snapshot mode reasoning capture has one narrow gap.**
 
@@ -3149,8 +3143,6 @@ asyncio.run(main())
 
 ## 8. AgentContextClient
 
-> **Preview.** Exported from `agentic_context` but not yet semver-committed.
-
 `AgentContextClient` (`src/agentic_context/ace_sdk_client.py`) is the SDK’s
 **adapter-free client**: use Beacon memory without `ClaudeAdapter`,
 `LangGraphAdapter`, or another framework adapter. It sits on the same
@@ -3249,7 +3241,7 @@ ingest_agent_message ──► POST /entries (agent)
 | `status` | Meaning | Model action |
 |----------|---------|--------------|
 | `ok` | Payload in `context` | Use it |
-| `not_ready` | Transport / preview failure | Use conversation context; do not retry repeatedly |
+| `not_ready` | Transport failure or endpoint not available | Use conversation context; do not retry repeatedly |
 | `invalid_pack` | Unknown pack id | Choose from `valid_pack_ids` |
 | `pack_removed` | Pack was withdrawn since the catalog was read (dropped from a refresh, or 404/410) | Stop calling it; do not answer from its earlier results |
 

@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "agent-context-sdk"
 version = "0.7.0"
-description = "Framework-agnostic SDK for ingesting AI agent conversation context into a Context Service."
+description = "Give AI agents customer context from Salesforce Data Cloud, with adapters for Claude Agent SDK, LangGraph, Google ADK, OpenAI Agents SDK and Microsoft Foundry."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "LicenseRef-Salesforce-Public-Code-License"

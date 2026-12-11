@@ -17,10 +17,11 @@ Public surface (semver-committed):
     SessionManager, AsyncSessionManager,
     IngestionCallbacks,
     CONTEXT_PACK_INSTRUCTION, CONTEXT_PACK_LIST_MARKER, CONTEXT_PACK_TIMEOUT_S,
-    SYSTEM_PROMPT_TYPE_CONTEXT_PACK.
+    SYSTEM_PROMPT_TYPE_CONTEXT_PACK,
+    AgentContextClient.
 
 Preview (exported, not yet semver-committed):
-    AgentContextClient, allocate_session_id.
+    allocate_session_id.
 
 Unified adapter façade (lazily loaded):
     ClaudeAdapter, GoogleAdkAdapter, LangGraphAdapter, FoundryAdapter,

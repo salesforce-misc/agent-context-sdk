@@ -1,6 +1,6 @@
 # client_hooks_demo — AgentContextClient via hooks + MCP tools
 
-One of two AgentContextClient demos (Design.md §8). This path wires the client
+One of two AgentContextClient demos (DESIGN.md §8). This path wires the client
 through host hooks (lifecycle) and MCP tools (mid-turn). The other path calls
 the same client methods directly:
 [`../client_direct_demo/`](../client_direct_demo/).

@@ -1,7 +1,14 @@
-# Agentic Context SDK — Quickstart
+# Agentic Context SDK: Quickstart
 
-Give your agent cross-session context in one screen. Deep reference lives in
-[ADVANCED.md](ADVANCED.md); prerequisites in [DEVELOPER_GUIDE.md](DEVELOPER_GUIDE.md).
+Give your agent the customer's context in every conversation: facts,
+preferences, past conversations, memories and structured data your org
+publishes. The SDK stores every turn in Beacon (the Salesforce Data Cloud
+service that stores agent conversations and serves customer context) and feeds
+the customer's context back to the agent on the next conversation.
+
+This page gets one agent working end to end. For step-by-step guides per
+framework, see [DEVELOPER_GUIDE.md](DEVELOPER_GUIDE.md). Every parameter and
+method is in [API_REFERENCE.md](API_REFERENCE.md).
 
 ## Install
 
@@ -9,552 +16,453 @@ Give your agent cross-session context in one screen. Deep reference lives in
 pip install agent-context-sdk
 ```
 
-That's the whole install. All five adapters ship inside this one distribution.
-The agent-framework SDKs themselves (`claude-agent-sdk`, `google-adk`,
-`langgraph`/`langchain-core`, `agent-framework-foundry`, `openai-agents`) are
-**not** bundled — you're expected to already have the one your agent runs on.
-If you don't, install it directly, e.g. `pip install claude-agent-sdk`.
-Requires Python 3.10+.
+Requires Python 3.10+. All five adapters ship in this one package, but the
+agent frameworks themselves are not bundled. Install the one your agent runs on:
 
-The distribution is `agent-context-sdk`; the import package is `agentic_context`.
-Every adapter is re-exported from the top-level package, so one import line
-reaches all five:
+| Framework | Adapter | Also install |
+|---|---|---|
+| Claude Agent SDK | `ClaudeAdapter` | `claude-agent-sdk` |
+| LangGraph | `LangGraphAdapter` | `langgraph langchain-core`, plus a model package such as `langchain-anthropic` |
+| Google ADK | `GoogleAdkAdapter` | `google-adk` |
+| OpenAI Agents SDK | `OpenAIAdapter` | `"openai-agents>=0.3"` |
+| Microsoft Foundry | `FoundryAdapter` | `agent-framework-foundry azure-identity` |
 
-```python
-from agentic_context import (
-    ClaudeAdapter, GoogleAdkAdapter, LangGraphAdapter, FoundryAdapter, OpenAIAdapter,
-)
-```
-
-These are resolved lazily — importing a name only loads that framework's SDK, so
-you can pull `ClaudeAdapter` without LangGraph/ADK present. If a framework SDK is
-missing, the adapter tells you exactly which package to install. Per-package
-imports work too if you prefer them — `from agentic_context_claude import
-ClaudeAdapter`, `from agentic_context_adk import GoogleAdkAdapter`,
-`from agentic_context_langgraph import LangGraphAdapter`,
-`from agentic_context_foundry import FoundryAdapter`, and
-`from agentic_context_openai import OpenAIAdapter`.
+Every adapter imports from the top-level package, for example
+`from agentic_context import ClaudeAdapter`.
 
 ## Credentials
 
-Every adapter authenticates through a Salesforce Connected App. Build
-**one** adapter for the whole app — constructors take no credentials — and pass
-an end user's auth **per call** (`auth=...`). Pick the auth that matches who
-the end user is:
+The SDK signs in through a Salesforce Connected App. Adapters hold no
+credentials: you build one auth object per user and pass it on each call as
+`auth=`. The auth also decides whose context is read and written (the owner).
+Pick the auth that matches who your end users are:
 
-- **Signed-in Salesforce user (`UserContextAuth`)** — the owner of their turns
-  is `auth.user_id`.
-- **Your customer, via a service account (`ContextAuth`)** — one per end user,
-  built with `aid=` and `xid=`; the owner is `xid`.
-- **Portal-minted key (`ApiKeyAuth(api_key, aid=, xid=)`)** — like
-  `ContextAuth`, one per end user; the owner is `xid`.
+| Your end users | Auth | Owner |
+|---|---|---|
+| Your customers, served by your backend | `ContextAuth` (Option A) | the `xid` you pass, for example `"cust-42"` |
+| Salesforce users who sign in to your app | `UserContextAuth` (Option B) | the user's Salesforce id, for example `"005xx000001X8UzAAK"` |
 
-A call without `auth=` raises `ValueError("... auth= is required ...")`. The
-examples below use a signed-in user's `user_auth`; any of the three works in
-its place.
+Both options give you a `my_auth.py` with the same `AGENT_ID` and `auth_for()`.
+Every example below imports it, so the examples work unchanged with either one.
 
-### Option A — `UserContextAuth.login()` (Salesforce user, OAuth + PKCE)
+### Option A: `ContextAuth` (your backend acts for your customers)
 
-Opens the Salesforce login page in a browser, catches the callback on a short-lived
-loopback listener, and returns an `auth` holding the user's refresh token.
+Setup in Salesforce is described in
+[AUTH.md §3](AUTH.md#3-contextauth-connected-app-acting-for-your-customers).
+Save this as `my_auth.py`:
 
 ```python
-from agentic_context import UserContextAuth
+# my_auth.py
+import os
+from pathlib import Path
 
-user_auth = UserContextAuth.login(
-    consumer_key="3MVG...",                  # Connected App consumer key
-    login_url="login.salesforce.com",        # login host, no scheme
-    aid="your_agent_id",                     # Registered agent id
-)
-# user_auth.user_id is the signed-in user's 005… — the owner of their turns.
-```
-
-The ECA referenced by `consumer_key` must register
-`http://localhost:53682/callback` as a callback URL, enable the web-server
-flow with **Require secret for web server flow** → off, and grant the scopes
-`api refresh_token cdp_ingest_api`. Pass a different `port=` to
-`UserContextAuth.login()` if 53682 is unavailable; register the matching
-callback.
-
-Salesforce may rotate the refresh token on each refresh. For a long-running
-process, hand `UserContextAuth.login()` an `on_refresh_token=…` callback and
-persist the new value — otherwise the token lives only in this process. For a
-backend serving users (not a local CLI), skip `.login()` and host your own
-callback with `UserContextAuth.authorization_request()` /
-`UserContextAuth.redeem_code()`; see [ADVANCED.md](ADVANCED.md) for the full
-backend flow and `RefreshTokenStore` wiring.
-
-A `ReauthRequired` exception from any adapter call means the refresh token
-has been revoked — route the user back through `UserContextAuth.login()`.
-
-### Option B — `ContextAuth` (Service account, JWT bearer)
-
-A backend acts for your customers under one service identity. No browser; the
-Connected App's RSA private key proves identity. Build one `ContextAuth` **per
-end user**, naming that user with `xid=`:
-
-```python
 from agentic_context import ContextAuth
 
-customer_auth = ContextAuth(
-    private_key=open("server.key").read(),  # PEM RSA private key
-    consumer_key="3MVG...",                  # Connected App consumer key
-    subject="you@example.com",               # Salesforce username (JWT bearer)
-    login_url="login.salesforce.com",        # login host, no scheme
-    aid="your_agent_id",                     # Registered agent id
-    xid=customer_id,                         # End user's external id = the owner
-)
+AGENT_ID = "support-bot"   # the agent id registered for your org
+PRIVATE_KEY = Path(os.environ["SF_PRIVATE_KEY_FILE"]).read_text()   # or load from your secret store
+
+_auths: dict[str, ContextAuth] = {}
+
+
+def auth_for(customer_id: str) -> ContextAuth:
+    """One auth per customer, reused for all of that customer's conversations."""
+    if customer_id not in _auths:
+        _auths[customer_id] = ContextAuth(
+            private_key=PRIVATE_KEY,
+            consumer_key=os.environ["SF_CONSUMER_KEY"],
+            subject=os.environ["SF_INTEGRATION_USER"],   # the Connected App's integration user
+            login_url=os.environ["SF_LOGIN_HOST"],       # e.g. acme.my.salesforce.com
+            aid=AGENT_ID,
+            xid=customer_id,                             # your id for the customer; owns the context
+        )
+    return _auths[customer_id]
 ```
 
-Pass it per call as `auth=customer_auth`, exactly like `user_auth` in the
-examples below. The owner is `xid` (an `owner_id=` passed alongside is
-ignored). `ContextAuth`s built from the same credentials share the JWT login,
-so many users don't multiply logins against your org's rate limits; the
-per-user token exchange stays separate. Call `await adapter.release(customer_auth)`
-when that user is done.
+The four `SF_*` variables are your app's settings. The SDK doesn't read them
+itself.
 
-## Wiring an adapter
+- **`xid` decides whose context is read and written.** Take the customer id
+  from your app's authenticated session, never from chat text.
+- **Reuse one auth per customer.** Each new auth object runs a new token
+  exchange.
+
+### Option B: `UserContextAuth` (signed-in Salesforce users)
+
+Calls run as the signed-in user, so data access and audit follow that user's
+Salesforce identity. For a script, notebook or desktop app, `login()` signs the
+user in through the browser. The Connected App needs the callback URL
+`http://localhost:53682/callback`, the web-server flow with "Require secret"
+off, and the scopes `api refresh_token cdp_ingest_api`
+([AUTH.md §4.1](AUTH.md#41-local-sign-in)).
+
+Save this as `my_auth.py` instead:
+
+```python
+# my_auth.py
+import os
+
+from agentic_context import UserContextAuth
+
+AGENT_ID = "support-bot"   # the agent id registered for your org
+
+_auth: UserContextAuth | None = None
+
+
+def auth_for(user_key: str) -> UserContextAuth:
+    """Signs the user in once and reuses the auth for the rest of the process.
+
+    With local sign-in there is one user per process, so user_key is unused:
+    the owner is always the signed-in user.
+    """
+    global _auth
+    if _auth is None:
+        _auth = UserContextAuth.login(
+            consumer_key=os.environ["SF_CONSUMER_KEY"],
+            login_url=os.environ["SF_LOGIN_HOST"],   # e.g. acme.my.salesforce.com
+            aid=AGENT_ID,
+        )
+        print("signed in as", _auth.user_id)       # e.g. 005xx000001X8UzAAK
+    return _auth
+```
+
+- `login()` opens the browser and waits up to 5 minutes for the sign-in to
+  finish. Pass `port=` if `53682` is taken, and register the matching callback
+  URL.
+- The refresh token lives only in this process. To keep it across runs, pass
+  `on_refresh_token=` and save each new token.
+- A `ReauthRequired` error from any call means the user's grant is gone
+  (expired, revoked or deactivated). Send them through sign-in again.
+- **Web apps and chat backends** host their own sign-in with
+  `UserContextAuth.authorization_request()` and `aredeem_code()`, and keep one
+  auth per signed-in user. Don't use `login()` on a server. See
+  [AUTH.md §4.2](AUTH.md#42-backend-hosted-sign-in).
+
+## Manage your agent context
+
+Pick your framework. Note each example is a complete script that uses `my_auth.py` 
+for auth related routines.
 
 ### Claude Agent SDK
 
 ```python
-from claude_agent_sdk import ClaudeAgentOptions, query  # your existing Claude Agent SDK code
-from agentic_context import ClaudeAdapter  # Agentic Context SDK
+import asyncio
 
-adapter = ClaudeAdapter(agent_id=your_agent_id)  # one, shared by every user
+from claude_agent_sdk import ClaudeAgentOptions, query
+from agentic_context import ClaudeAdapter
+from my_auth import AGENT_ID, auth_for
 
-options = ClaudeAgentOptions(model="<claude-model>")  # your existing Claude Agent SDK code
-options = adapter.apply_to(options, session_id=session_id, auth=user_auth)
-
-async for message in query(prompt=user_prompt, options=options):  # your existing Claude Agent SDK code
-    ...
+adapter = ClaudeAdapter(agent_id=AGENT_ID)   # one per app, shared by every customer
 
 
+async def chat(session_id: str, customer_id: str, text: str) -> str:
+    options = adapter.apply_to(
+        ClaudeAgentOptions(model="claude-sonnet-4-5", system_prompt="You are a helpful support agent."),
+        session_id=session_id,
+        auth=auth_for(customer_id),
+    )
+    reply = ""
+    async for message in query(prompt=text, options=options):
+        if getattr(message, "result", None):
+            reply = message.result
+    return reply
+
+
+async def main() -> None:
+    try:
+        print(await chat("ses-1", "cust-42", "I'm on the Pro plan and my invoice looks wrong."))
+        await adapter.end_session("ses-1")
+        await asyncio.sleep(30)   # newly ingested turns take about 30 seconds to become readable
+        # A new conversation for the same customer recalls the first one.
+        print(await chat("ses-2", "cust-42", "What did we talk about last time?"))
+    finally:
+        await adapter.close()   # waits for pending ingests
+
+
+asyncio.run(main())
 ```
 
-Prefer to wire the pieces yourself? Skip `apply_to`, build
-`adapter.mcp_server(...)` and `adapter.hooks(session_id, auth=user_auth)` yourself, and
-pass them to `ClaudeAgentOptions`. `apply_to` does both for you and leaves your
-`system_prompt` alone. `adapter.context_system_prompt_guidance()` is optional
-text you can append to your own prompt to teach the agent when to recall
-memory.
+What happens:
+
+1. `apply_to` adds two tools (`recall_customer_context` and
+   `get_context_pack`) and the hooks that read context and ingest each turn.
+   Your own prompt, tools and hooks are kept.
+2. On the first turn of `ses-2`, the customer's context from earlier
+   conversations is attached to the prompt.
+3. After each turn, the turn is ingested in the background.
+
+The 30-second pause is there because newly ingested turns take about that
+long to become readable. A real app doesn't need it: customers don't come back
+that quickly.
+
+Guide: [adapters/claude-agent-sdk.md](adapters/claude-agent-sdk.md).
 
 ### LangGraph
 
 ```python
-from agentic_context import LangGraphAdapter  # Agentic Context SDK
+import asyncio
 
-def build_graph(sdk_tools):  # your existing LangGraph code, wrapped in a function
-    tools = [*sdk_tools, *my_tools]
-    model_with_tools = model.bind_tools(tools)
-    ...  # add nodes (e.g. ToolNode(tools)) and edges as usual
-    return builder.compile()
+from langchain_anthropic import ChatAnthropic
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.prebuilt import create_react_agent
+from agentic_context import LangGraphAdapter
+from my_auth import AGENT_ID, auth_for
 
-async with LangGraphAdapter(graph=build_graph, agent_id=your_agent_id) as adapter:
-    await adapter.run(user_input, session_id=session_id, auth=user_auth)
+
+def build_graph(sdk_tools):
+    # The adapter calls this once with its tools. Add your own tools to the list.
+    llm = ChatAnthropic(model="claude-sonnet-4-5")
+    return create_react_agent(llm, [*sdk_tools], checkpointer=MemorySaver())
+
+
+async def main() -> None:
+    auth = auth_for("cust-42")
+    async with LangGraphAdapter(graph=build_graph, agent_id=AGENT_ID) as adapter:
+        records = await adapter.run("Where is order A-1001?", session_id="ses-1", auth=auth)
+        print(next(r.content for r in reversed(records) if r.event_type == "agent_response"))
+        await adapter.end_session("ses-1")
+
+
+asyncio.run(main())
 ```
 
-`graph=` takes a builder: the adapter calls it once with its SDK tools
-(`recall_customer_context` and `get_context_pack`) and drives the compiled graph
-it returns. That way the tools are bound to your model before the graph is
-compiled. Add your own tools alongside them in the same list. If your graph
-doesn't need the SDK tools, you can pass an already-compiled graph instead.
-
-The adapter is shared by every user; each `run()` passes that user's
-`auth=` and an explicit `session_id`. `run()` drives one turn and ingests all
-of its records (user message, reasoning, tool calls/results, reply) in one POST
-when the turn ends; use
-`async for r in adapter.stream(...)` to see each record as it's produced.
+Guide: [adapters/langgraph.md](adapters/langgraph.md).
 
 ### Google ADK
 
 ```python
-from google.adk.agents import LlmAgent  # your existing Google ADK code
-from agentic_context import GoogleAdkAdapter  # Agentic Context SDK
+import asyncio
 
-adapter = GoogleAdkAdapter(agent_id=your_agent_id)  # one, shared by every user
+from google.adk.agents import LlmAgent
+from google.adk.runners import Runner
+from google.adk.sessions import InMemorySessionService
+from google.genai import types
+from agentic_context import GoogleAdkAdapter
+from my_auth import AGENT_ID, auth_for
 
+adapter = GoogleAdkAdapter(agent_id=AGENT_ID)
 agent = LlmAgent(
-    name="my_agent",
-    model="<gemini-model>",
+    name="support_agent",
+    model="gemini-3-flash-preview",
+    instruction="You are a helpful support agent.",
     tools=[*adapter.default_tools()],
     **adapter.callback_kwargs(),
 )
+sessions = InMemorySessionService()
+runner = Runner(agent=agent, app_name="myapp", session_service=sessions)
 
-# Before each user's turn (ADK callbacks have no per-call auth=):
-await adapter.bind_auth(session_id, user_auth)
+
+async def main() -> None:
+    try:
+        session = await sessions.create_session(app_name="myapp", user_id="cust-42")
+        await adapter.bind_auth(session.id, auth_for("cust-42"))   # before the session's first turn
+        msg = types.Content(role="user", parts=[types.Part(text="Where is order A-1001?")])
+        async for event in runner.run_async(user_id="cust-42", session_id=session.id, new_message=msg):
+            if event.is_final_response() and event.content:
+                print("".join(part.text or "" for part in event.content.parts))
+        await adapter.end_session(session.id)
+    finally:
+        await adapter.close()
+
+
+asyncio.run(main())
 ```
 
-Context is fetched from ACE (Agent Context Engine) and every turn is ingested automatically via the
-ADK callbacks. `default_tools()` adds the agent-driven `recall_customer_context`
-and `get_context_pack` tools.
+ADK callbacks don't receive `auth=`, so bind each session with `bind_auth`
+before its first turn. An unbound session records nothing.
 
-### Microsoft Foundry
-
-```python
-from agent_framework import Agent, AgentSession  # your existing Microsoft Foundry code
-from agent_framework_foundry import FoundryChatClient  # your existing Microsoft Foundry code
-from agentic_context import FoundryAdapter  # Agentic Context SDK
-
-adapter = FoundryAdapter(agent_id=your_agent_id)  # one, shared by every user
-agent = Agent(FoundryChatClient(), instructions=MY_PROMPT)
-session = AgentSession(session_id=session_id)
-await adapter.run(agent, user_input, session=session, auth=user_auth)
-```
-
-The first `run`/`stream` for a `session_id` seeds FAST context once. Every turn
-registers `recall_customer_context` and `get_context_pack`. There is no
-`context_mode` knob.
-
+Guide: [adapters/google-adk.md](adapters/google-adk.md).
 
 ### OpenAI Agents SDK
 
 ```python
-from agents import Agent, Runner  # your existing OpenAI Agents SDK code
-from agentic_context import OpenAIAdapter  # Agentic Context SDK
+import asyncio
 
-adapter = OpenAIAdapter(agent_id=your_agent_id)  # one, shared by every user
+from agents import Agent, Runner
+from agentic_context import OpenAIAdapter
+from my_auth import AGENT_ID, auth_for
 
-agent = Agent(
-    name="my_agent",
-    model="<gpt-model>",
-    instructions=adapter.instructions_provider(
-        base=MY_PROMPT,
-        session_id=session_id,
-        auth=user_auth,
-    ),
-    tools=[*adapter.default_tools(session_id, auth=user_auth)],
-)
+adapter = OpenAIAdapter(agent_id=AGENT_ID)
 
-hooks = adapter.run_hooks(session_id, user_input=user_input, auth=user_auth)
-try:
-    result = await Runner.run(agent, user_input, hooks=hooks)
-finally:
-    await hooks.flush()
-```
 
-`instructions_provider` fetches the agent's context-pack catalog once per
-`session_id` and appends `[Available context packs]` to `base` on every turn.
-`run_hooks(session_id, user_input=...)` captures the run as one turn: the user
-message, the agent's replies, reasoning, and tool calls share one
-`interaction_id` and go to ACE in one POST when the run finishes. The hooks
-never see the run's input, so pass it as `user_input`. `flush()` in `finally`
-posts a run that ended without a final output (an exception, max turns); after
-a normal finish it is a no-op. With `Runner.run_streamed`, put the
-`stream_events()` loop inside the `try` instead, so `flush()` runs after the
-stream is consumed. `default_tools()` adds
-`recall_customer_context` and `get_context_pack`. Rebuild (or re-call
-`instructions_provider`) per new `session_id`.
-
-> **Why `base` flows through the adapter.** `Agent(instructions=…)` is a single
-> slot — the string (or callable returning the string) is the whole system
-> message. Claude's `ClaudeAgentOptions` splits this in two: `system_prompt`
-> (customer, static) and the `UserPromptSubmit` hook's `additionalContext`
-> (adapter, dynamic), merged by the SDK at turn time. OpenAI has no second
-> slot, so whatever emits `instructions` emits the whole thing — the adapter
-> needs `base` to produce `f"{base}\n\n{pack_list_block}"`.
-
-## Context packs (preview)
-
-A **context pack** is a named bundle of structured detail — a plan's rules, a
-customer's claims — that the agent pulls on demand, in addition to the fast
-context seeded at conversation open. Every adapter offers a `get_context_pack`
-tool, so any agent built from this Quickstart can offer packs. The tools you
-already wired include it: `default_tools()` on ADK, OpenAI, and Claude
-(`apply_to` registers it for you), the `sdk_tools` passed to your `graph=`
-builder on LangGraph, and `run` / `stream` on Foundry.
-LangGraph and Foundry also have an adapter method, `get_context_pack_list()`,
-that reads the catalog from `GET /api/v1/agentic/runtime-context-packs`. It is
-a method, not a tool.
-
-The tool accepts only the pack ids in the server-advertised catalog. An id
-outside it is rejected without a network call. Where the adapter takes a
-`valid_pack_ids` list, ADK, LangGraph, and OpenAI use it only as the fallback
-for when the catalog is empty. Foundry is different: a `valid_pack_ids` you pass
-to `make_get_context_pack_tool(...)` replaces the catalog, so an id that is in
-the catalog but not in your list is rejected. Claude always uses the catalog,
-which the `UserPromptSubmit` hook fetches. `make_get_context_pack_tool(...)` builds
-the tool on its own if you assemble a custom tool list. Its arguments differ per
-adapter:
-
-| Adapter | `make_get_context_pack_tool` arguments |
-|---|---|
-| Google ADK, LangGraph | `(valid_pack_ids, *, param_defaults, timeout)` — auth comes from `bind_auth` (ADK) or the `run`/`stream` call (LangGraph) |
-| OpenAI Agents SDK | `(valid_pack_ids, session_id, *, auth, param_defaults, timeout)` |
-| Microsoft Foundry | `(session_id, *, valid_pack_ids, auth, param_defaults, timeout)` |
-| Claude Agent SDK | `(session_id, *, auth, param_defaults, timeout)` — no id list |
-
-The tool is **best-effort and never raises**. It returns one of:
-
-- `{"status": "ok", "context_pack_version": ..., "context": {...}}` — the pack
-  payload, stamped with the version it was read at (when pinned).
-- `{"status": "not_ready", "detail": ...}` — the pack endpoint isn't live here
-  yet (this is a **preview** capability), or the read failed/timed out.
-- `{"status": "invalid_pack", "valid_pack_ids": [...]}` — the id isn't advertised.
-- `{"status": "pack_removed", "valid_pack_ids": [...]}` — the pack was
-  withdrawn mid-session (a catalog refresh dropped it, or Beacon returned
-  404/410). The model is told not to answer from its earlier results.
-- `{"status": "invalid_version", "message": ...}` — the model passed a
-  `context_pack_version` that isn't an integer (Claude, Google ADK, LangGraph,
-  OpenAI; Foundry's tool schema types it as an integer).
-- `{"status": "version_expired", "latest_version": ..., "latest": ...}` — the
-  pack has been republished since this agent saw the catalog. See
-  [Context-pack versioning](#context-pack-versioning-preview) below.
-
-The owner/subject is bound **server-side** from the resolved session — the LLM
-only ever supplies `context_pack_id`, an optional `params`, and a
-`context_pack_version` (**required** whenever the catalog entry advertises a
-`version`; see below).
-
-Every adapter also injects `CONTEXT_PACK_INSTRUCTION` for you.
-It is a shared, domain-neutral system-prompt block that tells the model when to
-reach for a pack, to fetch once and reuse, to echo `context_pack_version`
-whenever the catalog carries one, and to degrade gracefully on `not_ready` /
-`version_expired`. It goes ahead of the `[Available context packs]` catalog and
-after your own prompt. It's only added when the session's catalog lists at
-least one pack, since otherwise there's nothing to fetch. **Don't add it to your
-prompt yourself.**
-
-The first turn of each session fetches the server-published copy
-(`GET /api/v1/agentic/prompts/system/context_pack_instruction`) and pins it, so
-the text never changes mid-conversation. If the fetch fails or the server has no
-copy, the session uses the bundled constant instead and the turn carries on.
-After a failed fetch, new sessions skip the fetch for 10 s, so a ACE outage
-doesn't slow every new session's first turn.
-
-Where the instruction lands, per adapter:
-
-| Adapter | Injected by | Turn it off |
-|---|---|---|
-| Google ADK | `callback_kwargs()` (the system instruction) | — |
-| Claude Agent SDK | the `UserPromptSubmit` hook (`additionalContext`) | `apply_to(..., add_system_prompt_guidance=False)` or `hooks(..., inject_context_pack_instruction=False)` |
-| LangGraph | the injected `SystemMessage` that carries the catalog | — |
-| OpenAI Agents SDK | `instructions_provider(base=...)` | — |
-| Microsoft Foundry | `context_provider()` / `run()` | — |
-
-Most adapters add the instruction and catalog on every turn. Claude adds them
-once per Claude conversation, because hook `additionalContext` stays in Claude's
-history. It adds them again after a compaction, for a new conversation, or when
-the catalog changes. A turn that ends before its `Stop` hook fires gets them
-again on the next turn.
-
-If your prompt already contains the instruction (the server copy or the bundled
-text), the adapter doesn't add it a second time. Claude looks in
-`system_prompt` when it is a `str`, a preset's `append`, or a custom `prompt` (not
-a file prompt). `apply_to()` passes `system_prompt` to the hook for you; with
-manual `hooks()` wiring, pass `system_prompt=` yourself. LangGraph can't see the
-prompt inside your graph, so if you upgrade from an older setup, remove any
-`CONTEXT_PACK_INSTRUCTION` you added to it yourself.
-
-So wiring packs is just a matter of offering the tool. Use `default_tools()`
-**or** your own `make_get_context_pack_tool(...)`, not both — both register a
-tool named `get_context_pack`, and duplicate tool names are rejected or
-ambiguous.
-
-**Google ADK** — `default_tools()` already includes the tool. To set a fallback
-id list, build the list yourself instead:
-
-```python
-agent = LlmAgent(
-    name="my_agent",
-    model="gemini-3-flash-preview",
-    instruction=MY_PROMPT,
-    tools=[
-        adapter.make_context_retrieval_tool(),
-        adapter.make_get_context_pack_tool(["PlanRules", "Claims"]),
-    ],
-    **adapter.callback_kwargs(),
-)
-```
-
-**Claude Agent SDK** — `apply_to` (above) already registers and allows
-`get_context_pack`. If you wire it yourself, register `default_tools()` on the
-MCP server, allow both tools, and pass `hooks(...)` (with your `system_prompt`)
-so the instruction and catalog are injected:
-
-```python
-from claude_agent_sdk import ClaudeAgentOptions, create_sdk_mcp_server  # your existing Claude Agent SDK code
-
-server = create_sdk_mcp_server(
-    name="context", version="1.0.0",
-    tools=[*adapter.default_tools(session_id, auth=user_auth)],  # recall + get_context_pack
-)
-options = ClaudeAgentOptions(
-    system_prompt=MY_PROMPT,
-    mcp_servers={"context": server},
-    allowed_tools=[
-        "mcp__context__recall_customer_context",
-        "mcp__context__get_context_pack",
-    ],
-    hooks=adapter.hooks(session_id, auth=user_auth, system_prompt=MY_PROMPT),
-)
-```
-
-**LangGraph** — nothing extra to wire. The `sdk_tools` the adapter passes to
-your `graph=` builder already include `get_context_pack` (see
-[LangGraph](#langgraph)), so don't add a second `make_get_context_pack_tool(...)`
-to the list you bind.
-
-```python
-def build_graph(sdk_tools):
-    tools = [*sdk_tools, *my_tools]   # sdk_tools = recall + get_context_pack
-    model_with_tools = model.bind_tools(tools)
-    ...
-```
-
-**OpenAI Agents SDK** — `default_tools()` already includes the tool. Pass
-`valid_pack_ids=` to set the fallback id list.
-`instructions_provider` builds `base`, then the instruction, then the catalog,
-on every turn:
-
-```python
-agent = Agent(
-    name="my_agent",
-    model="gpt-4.1",
-    instructions=adapter.instructions_provider(
-        base=MY_PROMPT,
-        session_id=session_id,
-        auth=user_auth,
-    ),
-    tools=[
-        *adapter.default_tools(
-            session_id, valid_pack_ids=["PlanRules", "Claims"], auth=user_auth,
+async def chat(session_id: str, customer_id: str, text: str) -> str:
+    auth = auth_for(customer_id)
+    agent = Agent(
+        name="support",
+        model="gpt-4.1",
+        instructions=adapter.instructions_provider(
+            base="You are a helpful support agent.", session_id=session_id, auth=auth,
         ),
-    ],
-)
+        tools=[*adapter.default_tools(session_id, auth=auth)],
+    )
+    hooks = adapter.run_hooks(session_id, user_input=text, auth=auth)   # new hooks for every run
+    try:
+        result = await Runner.run(agent, text, hooks=hooks)
+    finally:
+        await hooks.flush()   # posts the turn even if the run failed
+    return result.final_output
+
+
+async def main() -> None:
+    try:
+        print(await chat("ses-1", "cust-42", "Where is order A-1001?"))
+        await adapter.end_session("ses-1")
+    finally:
+        await adapter.close()
+
+
+asyncio.run(main())
 ```
 
-**Microsoft Foundry** — nothing extra. `run` / `stream` register the pack
-tools and inject the instruction and catalog each turn:
+Guide: [adapters/openai-agents.md](adapters/openai-agents.md).
+
+### Microsoft Foundry
 
 ```python
-agent = Agent(FoundryChatClient(), instructions=MY_PROMPT)
+import asyncio
+
+from agent_framework import Agent, AgentSession
+from agent_framework_foundry import FoundryChatClient   # reads FOUNDRY_PROJECT_ENDPOINT and FOUNDRY_MODEL
+from azure.identity import AzureCliCredential           # uses your `az login` session
+from agentic_context import FoundryAdapter
+from my_auth import AGENT_ID, auth_for
+
+
+async def main() -> None:
+    adapter = FoundryAdapter(agent_id=AGENT_ID)
+    agent = Agent(FoundryChatClient(credential=AzureCliCredential()), instructions="You are a helpful support agent.")
+    session = AgentSession(session_id="ses-1")
+    try:
+        records = await adapter.run(agent, "Where is order A-1001?", session=session, auth=auth_for("cust-42"))
+        print(next(r.content for r in reversed(records) if r.event_type == "agent_response"))
+        await adapter.end_session("ses-1")
+    finally:
+        await adapter.close()
+
+
+asyncio.run(main())
 ```
 
-Building your own prompt with injection turned off? Call
-`await adapter.get_context_pack_instruction(session_id, auth=user_auth)` to get
-the text pinned for that session. It never raises; without `auth=` (or when the
-fetch fails) it returns the bundled text.
+Sign in to Azure with `az login` first, or pass any other Azure credential.
+Foundry doesn't read `CDP_DATASPACE`. Pass `dataspace=` if yours isn't
+`"default"`.
 
-Two optional knobs on `make_get_context_pack_tool(...)` (all five adapters;
-`default_tools()` doesn't take them, so build the tool yourself to use them):
-`param_defaults={...}` merges fixed pack `params` into every call (a key the
-model also sends overrides the default; if the model's value is blank the key
-is dropped, default included), and `timeout=` overrides the per-call HTTP budget — a pack POST
-fans out across slow sources, so it defaults to `CONTEXT_PACK_TIMEOUT_S`
-(60s), independent of the fast-read client timeout.
+Guide: [adapters/microsoft-foundry.md](adapters/microsoft-foundry.md).
 
-> **Preview.** The pack read is `POST /api/v1/agentic/context`, which may not be
-> deployed in every environment yet — hence the `not_ready` status and the
-> "degrade, never fail" guidance baked into `CONTEXT_PACK_INSTRUCTION`.
+## Manage your agent context without SDK: `AgentContextClient`
 
-### Context-pack versioning (preview)
+If your agent doesn't run on one of the five frameworks above, or you want to
+decide exactly when each ingest and read happens, call `AgentContextClient`
+directly. Your code makes three lifecycle calls, and the model gets two tools:
 
-A pack's shape (description, data needs, parameters) can change at any time
-when the catalog owner republishes it. If the agent plans against one revision
-and ACE has moved on since, the fetched pack may no longer carry the data
-needs the plan assumed. **Versioning** gives the agent a way to detect that
-and recover. Every adapter — Claude, Google ADK, LangGraph, Foundry, and
-OpenAI — wires this through the pack tool schema as a `context_pack_version`
-argument, and the shared `CONTEXT_PACK_INSTRUCTION` teaches the LLM when to
-pass it (**required** whenever the catalog entry carries a `version`;
-omitted only when the entry has no `version` field).
+| Call | Made by | When |
+|---|---|---|
+| `start_conversation` | Your code | Once, before the first model call |
+| `ingest_customer_message` | Your code | Each turn, before the model runs |
+| `ingest_agent_message` | Your code | Each turn, after the model's final reply |
+| `ace_get_context`, `ace_get_context_pack` | The model, through `call_tool` | When it needs the customer's context or a context pack |
 
-The flow:
-
-1. The pack catalog block (`[Available context packs]`) carries a `version`
-   on every pack entry the server knows a revision for.
-2. `CONTEXT_PACK_INSTRUCTION` tells the LLM to echo that `version` back to
-   `get_context_pack` as `context_pack_version` so it only gets back the same
-   revision it planned against.
-3. If ACE has republished the pack, it returns a
-   `{"status": "version_expired", "latest_version": ..., "latest": "..."}`
-   envelope — `latest` is a TOON description of the new pack (id,
-   description, version, dataNeeds). The LLM compares its plan to the new
-   dataNeeds and either retries with the new version or tells the user which
-   piece is no longer available. Guidance caps the retry at once per turn.
-
-Whenever the catalog entry for a pack carries a `version`, the LLM instruction
-makes `context_pack_version` mandatory — it MUST be echoed back on every call so
-the agent gets the exact revision it planned against. Only omit it when the
-catalog entry has no `version` field. The SDK defends the MUST at the tool
-boundary: if the model forgets to pass `context_pack_version`, or echoes one
-older than the cached catalog's, the adapter sends the catalog's version so a
-pinned call still goes out. Adapters fetch the catalog at each session's
-first turn. To also refetch it mid-session, pass
-`context_pack_catalog_ttl_s=` (seconds) to any adapter or to
-`AgentContextClient`; then a republish reaches the pinned version without
-waiting for a `version_expired` round-trip. The default, `None`, fetches the
-catalog only at a session's first turn. A refresh
-that sees a version go up adds a `notice` to that catalog entry, and the
-instruction tells the model to re-fetch a pack whose catalog `version` is
-higher than the `context_pack_version` on its earlier result. Until then it
-keeps reusing the earlier result (FETCH ONCE, THEN REUSE). The server
-also accepts a bare call without `context_pack_version` and serves the live
-revision — that path is reserved for pre-versioned deployments where the server
-has not yet started advertising `version` in the catalog.
-
-## Shared defaults
-
-The examples above pass only the essentials. The adapters share a set of
-optional knobs, so you can stay on the defaults until you need to tune them.
-These are the same across Claude, Google ADK, LangGraph, Foundry, and OpenAI
-unless noted:
-
-| Parameter | Default | What it controls |
-| --- | --- | --- |
-| `context_mode` | `"auto"` | `"auto"` seeds fast context once, then lets the agent call recall on demand. `"manual"` turns off automatic injection; the recall tool stays registered. Claude, ADK, LangGraph, and OpenAI accept both; LangGraph also accepts `"per-turn"`. Foundry has no mode knob — it always seeds once and always registers the tools. |
-| `dataspace` | `CDP_DATASPACE`, then `"default"` | The CDP dataspace records are written to and read from. Foundry doesn't read `CDP_DATASPACE`; it defaults straight to `"default"`. |
-| `owner_type` | from the per-call `auth` | Identity kind of the owner: `"employee"` with `UserContextAuth`, `"individual"` with `ContextAuth` or `ApiKeyAuth`. Exposed on all five adapters. |
-
-Claude and OpenAI also take `use_async` (default `True`). None of these are
-required to get started; pass them only to override the default shown here.
-
-
-## One adapter, many users
-
-Every example above keeps **one** adapter and passes each user's auth on the
-call. Adapter constructors take no credentials.
+This example uses the Anthropic Messages API as the model loop
+(`pip install anthropic`, with `ANTHROPIC_API_KEY` set). Any model that
+supports tool calls works the same way.
 
 ```python
-async with LangGraphAdapter(graph=build_graph, agent_id=your_agent_id) as adapter:
-    await adapter.run(user_input, session_id=session_id, auth=user_auth)
-    ...
-    await adapter.end_session(session_id)   # conversation over
-    await adapter.release(user_auth)        # user logged out / done
+import json
+
+import anthropic
+from agentic_context import AgentContextClient
+from my_auth import AGENT_ID, auth_for
+
+model = anthropic.Anthropic()   # reads ANTHROPIC_API_KEY
+ace = AgentContextClient()      # one instance per end user
+
+
+def run_tool(name: str, args: dict) -> str:
+    try:
+        return json.dumps(ace.call_tool(name, args), default=str)
+    except (ValueError, RuntimeError) as e:   # a bad tool call: tell the model
+        return json.dumps({"status": "error", "message": str(e)})
+
+
+def chat(text: str, system: str, tools: list[dict], history: list[dict]) -> str:
+    ace.ingest_customer_message(text)
+    history.append({"role": "user", "content": text})
+    while True:
+        response = model.messages.create(
+            model="claude-sonnet-4-5", max_tokens=1024,
+            system=system, tools=tools, messages=history,
+        )
+        history.append({"role": "assistant", "content": response.content})
+        if response.stop_reason != "tool_use":
+            break
+        history.append({"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": block.id, "content": run_tool(block.name, block.input)}
+            for block in response.content if block.type == "tool_use"
+        ]})
+    reply = "".join(block.text for block in response.content if block.type == "text")
+    if reply.strip():
+        ace.ingest_agent_message(reply)
+    return reply
+
+
+def main() -> None:
+    try:
+        opened = ace.start_conversation(
+            "ses-1", title="support chat", auth=auth_for("cust-42"), agent_id=AGENT_ID,
+        )
+        system = "You are a helpful support agent.\n\n" + opened["system_prompt_suffix"]
+        tools = [
+            {"name": s["name"], "description": s["description"], "input_schema": s["parameters"]}
+            for s in ace.tool_specs()
+        ]
+        history: list[dict] = []
+        print(chat("I'm on the Pro plan and my invoice looks wrong.", system, tools, history))
+        print(chat("Which plan did I say I'm on?", system, tools, history))
+    finally:
+        ace.reset()   # local cleanup only; the conversation can be resumed later
+
+
+main()
 ```
 
-- **One session, one owner.** The first call on a `session_id` binds it to that
-  auth's owner (`user_id` for `UserContextAuth`, `xid` for `ContextAuth` /
-  `ApiKeyAuth`). A call on it with a different owner raises `ValueError`; a new
-  auth for the same owner (the user signed in again) is fine.
-  `end_session(session_id)` frees the id.
-- **Your app owns the lifecycle.** Reuse one auth object per user. Call
-  `release(auth)` when they are done — it is final, so their next sign-in
-  brings a new auth. `end_session` does not close auths. Call `close()` (or
-  leave the `async with`) at shutdown.
-- **Omitting `session_id`.** Claude, OpenAI, and Google ADK fall back to that
-  owner's most recently written session. LangGraph and Foundry always need an
-  explicit `session_id`.
-- **Framework callbacks without `auth=`.** Google ADK binds per session:
-  `await adapter.bind_auth(session_id, user_auth)` before the turn. Foundry
-  does the same before a direct `agent.run()`; its own `run` / `stream(auth=)`
-  bind for you.
-- **The context-pack catalog is per agent**, shared by all users.
+- **The methods are synchronous.** In an async app, call them with
+  `await asyncio.to_thread(ace.ingest_customer_message, text)` so the event
+  loop isn't blocked.
+- **Only messages are ingested.** Tool calls and intermediate model steps are
+  not.
+- **One instance serves one end user.** Build one per user, or call `reset()`
+  before reusing it for another. Don't run its calls from several threads at
+  once.
+- `start_conversation` returns the customer's context as `opened["context"]`.
+  Add it to the prompt if you want it in front of the model from the first turn.
 
-See [DEVELOPER_GUIDE.md](DEVELOPER_GUIDE.md#one-adapter-many-signed-in-users-per-call-auth)
-for which methods take `auth=` on each adapter.
+Full reference, error handling and wiring patterns (hooks with an MCP server,
+or graph nodes): [AGENT_CONTEXT_CLIENT.md](AGENT_CONTEXT_CLIENT.md).
 
+## Context packs
 
-## Without an adapter — `AgentContextClient` (preview)
+A context pack is a named bundle of structured data, such as a plan's coverage
+rules or a customer's open claims, that the agent fetches when it needs it.
+Every example above already offers packs. With an adapter, the
+`get_context_pack` tool is part of the default wiring, and the adapter adds the
+list of available packs and a short instruction to the prompt. With
+`AgentContextClient`, the `ace_get_context_pack` tool and
+`system_prompt_suffix` do the same. You don't need to add anything.
 
-If your runtime has no adapter, or you need to own the lifecycle yourself,
-`AgentContextClient` exposes the same ingestion lifecycle and mid-turn tools the
-adapters use internally. Same `auth` as above. See
-[AGENT_CONTEXT_CLIENT.md](AGENT_CONTEXT_CLIENT.md).
+Status values, fixed parameters and versioning are in
+[API_REFERENCE.md §2.6](API_REFERENCE.md#26-context-packs-all-adapters).
 
+## Lifecycle in one paragraph
+
+Build one adapter per agent at startup and share it across customers. One
+`session_id` is one conversation and belongs to one customer. Reusing a
+`session_id` continues that conversation, and a new one still recalls the
+earlier ones. Call `end_session(session_id)` when a conversation ends,
+`release(auth)` when a customer is done (it is final), and `close()` at
+shutdown. Details: [API_REFERENCE.md §2.4](API_REFERENCE.md#24-lifecycle-rules-all-adapters).
 
 ## Next steps
 
-- Prerequisites, Connected App setup, env vars → [DEVELOPER_GUIDE.md](DEVELOPER_GUIDE.md)
-- Full constructor tables, sync mode, snapshot handoff, HTTP observability, go-live checklists, troubleshooting → [ADVANCED.md](ADVANCED.md)
+- Step-by-step integration per framework: [DEVELOPER_GUIDE.md](DEVELOPER_GUIDE.md) and [adapters/](adapters/)
+- Connected App setup, signed-in users and token stores: [AUTH.md](AUTH.md)
+- Every parameter and method, limits and troubleshooting: [API_REFERENCE.md](API_REFERENCE.md)
+- Full `AgentContextClient` reference, for runtimes without an adapter: [AGENT_CONTEXT_CLIENT.md](AGENT_CONTEXT_CLIENT.md)

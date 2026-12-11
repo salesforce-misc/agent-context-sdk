@@ -54,4 +54,5 @@ the `async with` block closes every connection.
 For end-of-session snapshot drains, signed-in users (`auth=` per call), and
 full integration guidance — required flow, hook
 reference, mode constraints, common pitfalls, verification — see
-[`docs/DEVELOPER_GUIDE.md`](../../docs/DEVELOPER_GUIDE.md).
+[`docs/adapters/langgraph.md`](../../docs/adapters/langgraph.md) (steps + example) and
+[`docs/API_REFERENCE.md`](../../docs/API_REFERENCE.md) (full reference).

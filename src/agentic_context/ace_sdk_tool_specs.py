@@ -2,7 +2,7 @@
 # All rights reserved.
 # For full license text, see the LICENSE.txt file
 
-"""AgentContextClient model tool schemas (Design.md §8). Used by ``tool_specs`` / ``call_tool``."""
+"""AgentContextClient model tool schemas (DESIGN.md §8). Used by ``tool_specs`` / ``call_tool``."""
 from __future__ import annotations
 
 from typing import Any

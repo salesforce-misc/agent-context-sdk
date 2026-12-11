@@ -70,7 +70,7 @@ def test_variable_for_trace(now: datetime) -> None:
 
 
 def test_event_type_values(now: datetime) -> None:
-    """All five valid event types from Design.md §2.2 can be set."""
+    """All five valid event types from DESIGN.md §2.2 can be set."""
     valid_types = ["user_message", "agent_response", "agent_reasoning", "tool_call", "tool_result"]
     for etype in valid_types:
         r = Record(

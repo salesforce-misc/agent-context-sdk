@@ -6,7 +6,7 @@ description: >-
 
 # ace-mid-turn-tools
 
-Design.md §8.
+DESIGN.md §8.
 
 **Lifecycle** (host): `start_conversation`, `ingest_customer_message`,
 `ingest_agent_message`

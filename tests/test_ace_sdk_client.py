@@ -2,7 +2,7 @@
 # All rights reserved.
 # For full license text, see the LICENSE.txt file
 
-"""Unit tests for AgentContextClient (Design.md §8)."""
+"""Unit tests for AgentContextClient (DESIGN.md §8)."""
 from __future__ import annotations
 
 import json

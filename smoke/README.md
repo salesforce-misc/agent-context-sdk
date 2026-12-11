@@ -1,6 +1,6 @@
 # Adapter smoke tests
 
-One scenario, one set of checks, every adapter. Each adapter runs the same two-turn conversation through its **real framework**. The Beacon traffic it produces is checked against the core ingestion contract (`docs/Design.md`):
+One scenario, one set of checks, every adapter. Each adapter runs the same two-turn conversation through its **real framework**. The Beacon traffic it produces is checked against the core ingestion contract (`docs/DESIGN.md`):
 
 1. "Where is my order A-1001?" → the agent calls `lookup_order` → it replies.
 2. "Thanks! Please send me updates by email." → it replies with no tool call.

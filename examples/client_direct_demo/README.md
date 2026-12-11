@@ -1,6 +1,6 @@
 # client_direct_demo — AgentContextClient via direct method calls
 
-One of two AgentContextClient demos (Design.md §8). This path calls client methods
+One of two AgentContextClient demos (DESIGN.md §8). This path calls client methods
 directly from the host. The other path wires the same client through hooks:
 [`../client_hooks_demo/`](../client_hooks_demo/).
 

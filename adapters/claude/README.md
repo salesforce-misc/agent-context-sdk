@@ -1,5 +1,7 @@
 # agentic-context-claude
 
+> Step-by-step integration with a complete example: [`docs/adapters/claude-agent-sdk.md`](../../docs/adapters/claude-agent-sdk.md). Auth setup: [`docs/AUTH.md`](../../docs/AUTH.md).
+
 Claude Agent SDK adapter for agent-context-sdk.
 
 ## Usage
@@ -51,4 +53,4 @@ Rules:
 - With `session_id=None`, a call uses the caller's most recently written
   session (never another owner's).
 
-See `docs/Design.md` §3 for the full design specification.
+See `docs/DESIGN.md` §3 for the full design specification.

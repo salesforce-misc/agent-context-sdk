@@ -1,5 +1,7 @@
 # agentic-context-openai
 
+> Step-by-step integration with a complete example: [`docs/adapters/openai-agents.md`](../../docs/adapters/openai-agents.md). Auth setup: [`docs/AUTH.md`](../../docs/AUTH.md).
+
 OpenAI adapter for agent-context-sdk. Normalizes Chat Completions
 messages or OpenAI Agents SDK Responses items into Beacon `Record`s and ships
 them through the shared `SessionManager` lifecycle.

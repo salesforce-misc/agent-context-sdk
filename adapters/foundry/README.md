@@ -1,5 +1,7 @@
 # agentic-context-foundry
 
+> Step-by-step integration with a complete example: [`docs/adapters/microsoft-foundry.md`](../../docs/adapters/microsoft-foundry.md). Auth setup: [`docs/AUTH.md`](../../docs/AUTH.md).
+
 Microsoft Foundry adapter for the [agent-context-sdk](https://github.com/salesforce-misc/agent-context-sdk) SDK.
 
 This adapter reads Foundry agent turns and emits them as Records for ingestion into the Context Service, and retrieves context for the agent with GET /context.

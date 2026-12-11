@@ -1,12 +1,9 @@
-# AgentContextClient — adapter-free integration (preview)
+# AgentContextClient: adapter-free integration
 
 Use `AgentContextClient` when you can't use one of the framework adapters (custom
 runtime, unsupported framework, or you need explicit control over when
 ingestion happens). It runs on the same stack as the adapters; your host
 calls it directly instead of an adapter doing it for you.
-
-> **Preview.** `AgentContextClient` is exported from `agentic_context` but is not yet
-> part of the semver-stable surface. Method names and return shapes may change.
 
 ## When to use it
 
@@ -22,7 +19,7 @@ calls it directly instead of an adapter doing it for you.
 | Lifecycle | `start_conversation` | Host | Once, before the first model call |
 | Lifecycle | `ingest_customer_message` | Host | Each user turn, before the model runs |
 | Lifecycle | `ingest_agent_message` | Host | Each turn, after the model's final reply |
-| Mid-turn tool | `ace_get_context` | Model | When it needs customer memory |
+| Mid-turn tool | `ace_get_context` | Model | When it needs the customer's context |
 | Mid-turn tool | `ace_get_context_pack` | Model | When it needs structured pack data |
 
 Lifecycle stays in the host on purpose: if the model were responsible for it,
@@ -255,7 +252,7 @@ with your model and route the model's tool calls through `call_tool`.
 
 | Tool | Arguments | Returns |
 |---|---|---|
-| `ace_get_context` | `conversation_id?` | Latest customer memory for the conversation. |
+| `ace_get_context` | `conversation_id?` | Latest customer context for the conversation. |
 | `ace_get_context_pack` | `context_pack_id` (required), `params?`, `conversation_id?` | Structured data from one context pack. Valid ids come from the catalog in `system_prompt_suffix`; `params` takes only the pack's declared parameters. |
 
 #### 2.1 `tool_specs()` — Get tool schemas

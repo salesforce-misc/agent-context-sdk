@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AgentContextClient via direct method calls (Design.md §8).
+"""AgentContextClient via direct method calls (DESIGN.md §8).
 
 One of two AgentContextClient demos: call start_conversation /
 ingest_customer_message / ingest_agent_message / call_tool from the host.

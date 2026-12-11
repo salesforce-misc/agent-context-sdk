@@ -883,7 +883,7 @@ class GoogleAdkAdapter:
                     "status": "not_ready",
                     "context_pack_id": context_pack_id,
                     "message": (
-                        "Context pack retrieval is a preview capability and is not "
+                        "Context pack retrieval is not "
                         "available in this environment yet. Fall back to the context "
                         "you already have."
                     ),
