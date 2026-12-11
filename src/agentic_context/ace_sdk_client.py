@@ -25,6 +25,7 @@ from ._connections import check_owner_id
 from .ace_sdk_tool_specs import TOOL_SPECS
 from .auth import ContextAuth, UserContextAuth
 from .client import IngestionClient
+from .lineage import LineageEvent, source_time
 from .models import Record
 from .retrieval import (
     CONTEXT_PACK_INSTRUCTION,
@@ -752,6 +753,33 @@ class AgentContextClient:
             "role": role_l,
             "interaction_id": iid,
         }
+
+    def ingest_lineage(
+        self,
+        event: LineageEvent,
+        *,
+        interaction_id: str,
+        observed_at: datetime,
+        conversation_id: str | None = None,
+    ) -> str:
+        """Submit one metadata-only lineage step in an open conversation.
+
+        The returned ID identifies the producer revision. Acceptance by Beacon
+        does not establish visibility in the lakehouse.
+        """
+        self._require_ready()
+        assert self._agent_id is not None
+        conversation_id = self._resolve_conversation(conversation_id)
+        manager = self._sessions.get(conversation_id)
+        if manager is None:
+            raise RuntimeError("open a conversation before recording lineage")
+        manager.ingest([Record(
+            event_id=event.event_id, session_id=conversation_id, agent_id=self._agent_id,
+            event_type="context_lineage", participant_id=self._agent_id, category="Trace",
+            interaction_id=interaction_id, variable={"Name": "ACEContextLineage"},
+            timestamp=source_time(observed_at), lineage=event,
+        )])
+        return event.entry_id
 
     def ingest_customer_message(
         self,

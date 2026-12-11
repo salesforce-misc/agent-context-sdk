@@ -13,7 +13,9 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any, Protocol, runtime_checkable
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from .lineage import ATTRIBUTE_TEXT_FIELD, LineageEvent
 
 
 def to_ace_timestamp(value: datetime | None = None) -> str:
@@ -53,8 +55,8 @@ class Record(BaseModel):
       variable       -> "variable"
       timestamp      -> "timestamp"
 
-    ``event_id`` is local only and not sent (Beacon assigns entry ids), so
-    re-sending the same record writes a duplicate entry.
+    ``event_id`` is local only. Explicit lineage uses its own stable
+    producer event identity and revision as the Beacon entry id.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -72,6 +74,17 @@ class Record(BaseModel):
     attachments: list[dict[str, Any]] | None = None     # Beacon: "attachments". [{contentType, contentUrl}]. Message entries only.
     timestamp: datetime                                 # Beacon: "timestamp". ISO 8601 UTC.
     metadata: dict[str, Any] = Field(default_factory=dict)  # Adapter-internal extras (not sent to Beacon)
+    lineage: LineageEvent | None = None
+
+    @model_validator(mode="after")
+    def _lineage_scope(self):
+        if self.lineage is not None:
+            if not self.session_id or not self.agent_id or not self.interaction_id:
+                raise ValueError("lineage requires a bound conversation, agent and interaction")
+            if self.category != "Trace":
+                raise ValueError("lineage AttributeText requires a Trace entry")
+            self.lineage.merge_attribute_text((self.variable or {}).get(ATTRIBUTE_TEXT_FIELD))
+        return self
 
     @field_validator("timestamp")
     @classmethod

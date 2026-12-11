@@ -27,6 +27,7 @@ from . import _retry
 from .callbacks import IngestionCallbacks
 from .client import IngestionClient, IngestionError
 from .client_async import AsyncIngestionClient
+from .lineage import ATTRIBUTE_TEXT_FIELD
 from .models import Record, to_ace_timestamp
 from .retrieval import AsyncRetrievalClient, RetrievalClient
 
@@ -216,12 +217,12 @@ class SessionManager:
             return
 
         # Capture session_id from first record if not set
-        if not self._session_id:
-            self._session_id = records[0].session_id
-
-        self._ensure_lifecycle()
+        session_id = self._session_id or records[0].session_id
+        self._check_lineage_scope(records, self._agent_id, session_id)
+        self._session_id = session_id
         entries = self._to_beacon_entries(records, self._owner_id)
         chunks = _chunk_entries(entries)
+        self._ensure_lifecycle()
 
         for chunk in chunks:
             for attempt in range(_retry._MAX_RETRIES + 1):
@@ -451,6 +452,12 @@ class SessionManager:
                 pass
 
     @staticmethod
+    def _check_lineage_scope(records: list[Record], agent_id: str, session_id: str | None) -> None:
+        if any(record.lineage is not None and (record.agent_id != agent_id or record.session_id != session_id)
+               for record in records):
+            raise ValueError("lineage record does not match the bound agent and session")
+
+    @staticmethod
     def _to_beacon_entries(records: list[Record], owner_id: str) -> list[dict[str, Any]]:
         """Transform Records to Beacon entry format.
 
@@ -481,6 +488,8 @@ class SessionManager:
             # interactionId is optional per API — only include if set
             if r.interaction_id:
                 entry["interactionId"] = r.interaction_id
+            if r.lineage is not None:
+                entry["id"] = r.lineage.entry_id
             # Add content for Message entries (user_message, agent_response)
             if r.content is not None:
                 entry["content"] = r.content
@@ -491,6 +500,9 @@ class SessionManager:
             # Add variable for Trace entries (tool_call, tool_result, agent_reasoning)
             if r.variable:
                 entry["variable"] = SessionManager._normalize_trace_variable(r.variable)
+            if r.lineage is not None:
+                variable = entry.setdefault("variable", {})
+                variable[ATTRIBUTE_TEXT_FIELD] = r.lineage.merge_attribute_text(variable.get(ATTRIBUTE_TEXT_FIELD))
             entries.append(entry)
         return entries
 
@@ -621,6 +633,7 @@ class AsyncSessionManager:
             if self._closed:
                 raise RuntimeError(_ERR_SESSION_CLOSED)
             first_session = records[0].session_id
+            SessionManager._check_lineage_scope(records, self._agent_id, self._session_id or first_session)
             if not self._session_id:
                 self._session_id = first_session
             elif first_session and first_session != self._session_id:
