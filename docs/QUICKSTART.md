@@ -286,10 +286,14 @@ adapter:
 
 The tool is **best-effort and never raises**. It returns one of:
 
-- `{"status": "ok", "context": {...}}` — the pack payload.
+- `{"status": "ok", "context_pack_version": ..., "context": {...}}` — the pack
+  payload, stamped with the version it was read at (when pinned).
 - `{"status": "not_ready", "detail": ...}` — the pack endpoint isn't live here
   yet (this is a **preview** capability), or the read failed/timed out.
 - `{"status": "invalid_pack", "valid_pack_ids": [...]}` — the id isn't advertised.
+- `{"status": "pack_removed", "valid_pack_ids": [...]}` — the pack was
+  withdrawn mid-session (a catalog refresh dropped it, or Beacon returned
+  404/410). The model is told not to answer from its earlier results.
 - `{"status": "invalid_version", "message": ...}` — the model passed a
   `context_pack_version` that isn't an integer (Claude, Google ADK, LangGraph,
   OpenAI; Foundry's tool schema types it as an integer).
@@ -474,8 +478,18 @@ Whenever the catalog entry for a pack carries a `version`, the LLM instruction
 makes `context_pack_version` mandatory — it MUST be echoed back on every call so
 the agent gets the exact revision it planned against. Only omit it when the
 catalog entry has no `version` field. The SDK defends the MUST at the tool
-boundary: if the model forgets to pass `context_pack_version`, the adapter
-auto-fills it from the cached catalog so a pinned call still goes out. ACE
+boundary: if the model forgets to pass `context_pack_version`, or echoes one
+older than the cached catalog's, the adapter sends the catalog's version so a
+pinned call still goes out. Adapters fetch the catalog at each session's
+first turn. To also refetch it mid-session, pass
+`context_pack_catalog_ttl_s=` (seconds) to any adapter or to
+`AgentContextClient`; then a republish reaches the pinned version without
+waiting for a `version_expired` round-trip. The default, `None`, fetches the
+catalog only at a session's first turn. A refresh
+that sees a version go up adds a `notice` to that catalog entry, and the
+instruction tells the model to re-fetch a pack whose catalog `version` is
+higher than the `context_pack_version` on its earlier result. Until then it
+keeps reusing the earlier result (FETCH ONCE, THEN REUSE). The server
 also accepts a bare call without `context_pack_version` and serves the live
 revision — that path is reserved for pre-versioned deployments where the server
 has not yet started advertising `version` in the catalog.

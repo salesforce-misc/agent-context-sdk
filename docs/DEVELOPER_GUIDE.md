@@ -527,7 +527,7 @@ Memory recall and ingestion are wired separately:
 |------|------|--------------|
 | `recall_customer_context` tool (via `mcp_server`) | The **agent** calls it when it decides it needs memory | Owner-scoped profile lookup. Registered in every mode. |
 | `get_context_pack` tool (via `mcp_server`) | The **agent** calls it to read a named context pack | Pack-scoped read; see [§3.5.3](#353-context-packs). Registered in every mode. |
-| `UserPromptSubmit` hook | Before each user message — behaviour set by `context_mode` | `"auto"` seeds fast memory as `additionalContext` once at conversation-open; `"manual"` seeds none. In both modes, the context-pack catalog (and, when the catalog lists a pack, the instruction) is attached on the first turn of each Claude conversation. See [§3.5.2](#352-memory-modes-auto--manual) and [§3.5.3](#353-context-packs). |
+| `UserPromptSubmit` hook | Before each user message — behaviour set by `context_mode` | `"auto"` seeds fast memory as `additionalContext` once at conversation-open; `"manual"` seeds none. In both modes, the context-pack catalog (and, when the catalog lists a pack, the instruction) is attached on the first turn of each Claude conversation, and again when a catalog refresh (only if `context_pack_catalog_ttl_s` is set) changes it. See [§3.5.2](#352-memory-modes-auto--manual) and [§3.5.3](#353-context-packs). |
 | `PreCompact` hook | Before Claude compacts the conversation | Marks the instruction and catalog for re-attaching on the next turn, since the summary may drop them. |
 | `Stop` hook | After each agent turn completes | Marks this turn's instruction/catalog as delivered, reads new transcript lines, transforms them into records, ingests to Beacon. Uses `last_assistant_message` for the reply (the transcript may not be flushed yet). Always on. |
 
@@ -605,7 +605,7 @@ Notes:
 
 A **context pack** is a named, server-published bundle of structured data (enrollments, dependents, handbook passages, …) that the agent can read on demand. Beacon advertises the packs available to your agent as a **catalog**; the agent picks one and calls the `get_context_pack` tool. The Claude adapter wires all of this for you when you use `apply_to()` (or `hooks()` + `mcp_server()`).
 
-**Catalog.** On the first turn the adapter sees for a `session_id` (the same "open" turn as [§3.5.2](#352-memory-modes-auto--manual), in both context modes), the `UserPromptSubmit` hook fetches the catalog with `GET /api/v1/agentic/runtime-context-packs` for your `agent_id`. It renders it as the marker line `[Available context packs]` followed by a JSON object keyed by pack id; each entry has `description`, `dataNeeds` (a list of `{name, dataNeedDescription, parameters}`) and, when Beacon reports an integer revision, `version`. The fetch is best-effort: on failure a warning is logged and the previous catalog (initially the empty `[Available context packs]\n{}`) stays in effect. The catalog and the allowed pack ids are **adapter-wide** state, shared by all sessions, and are refreshed only at an open turn (or patched by a `version_expired` result, below).
+**Catalog.** On the first turn the adapter sees for a `session_id` (the same "open" turn as [§3.5.2](#352-memory-modes-auto--manual), in both context modes), the `UserPromptSubmit` hook fetches the catalog with `GET /api/v1/agentic/runtime-context-packs` for your `agent_id`. It renders it as the marker line `[Available context packs]` followed by a JSON object keyed by pack id; each entry has `description`, `dataNeeds` (a list of `{name, dataNeedDescription, parameters}`) and, when Beacon reports an integer revision, `version`. When a refresh sees a pack's `version` go up, that entry also carries a `notice` telling the model its earlier results for the pack are out of date; the notice stays until the next refresh. The fetch is best-effort: on failure a warning is logged and the previous catalog (initially the empty `[Available context packs]\n{}`) stays in effect. The catalog and the allowed pack ids are **adapter-wide** state, shared by all sessions. By default they are fetched only at an open turn. Pass `context_pack_catalog_ttl_s=` (seconds) to the constructor to also refetch them on any turn once the cached copy is that old, so packs added, removed, or republished mid-conversation reach the model. A failed refetch keeps the cached catalog and waits a full interval before trying again. A `version_expired` result also patches the cache (below).
 
 **Instruction.** `CONTEXT_PACK_INSTRUCTION` is the guidance that teaches the model how to use the catalog and `get_context_pack`. The hook attaches the server-published copy (`GET /api/v1/agentic/prompts/system/context_pack_instruction`, fetched once per session and pinned for it) and falls back to the bundled `CONTEXT_PACK_INSTRUCTION` (importable from `agentic_context_claude` or `agentic_context`) if the fetch misses or fails. It is attached **ahead of the catalog**, and **only** when the catalog lists at least one pack, `inject_context_pack_instruction` is true (`apply_to(..., add_system_prompt_guidance=True)`, the default), and your `system_prompt` does not already contain it (the check looks at a `str`, a preset's `append`, or a custom `prompt`, for either the server or bundled text). `adapter.get_context_pack_instruction(session_id)` (a coroutine) returns the text pinned for a session if you want to place it in your own prompt; pair it with `inject_context_pack_instruction=False`.
 
@@ -618,12 +618,13 @@ A **context pack** is a named, server-published bundle of structured data (enrol
 
 If a hook input carries no Claude conversation id, the blocks are attached every turn. When there is nothing new to attach (no memory to seed, blocks already delivered), the hook returns `{}`.
 
-**The `get_context_pack` tool.** Input schema: `context_pack_id` (string, required), `params` (string — a JSON object whose keys are the parameter names from the pack's data needs), `context_pack_version` (integer, optional). The owner is bound server-side from the session's owner; the model never supplies it (an `owner_id` key in `params` is discarded). Blank parameter values are dropped. If the model omits `context_pack_version`, the adapter fills in the version cached from the catalog. The tool never raises; it returns a JSON text block with one of these `status` values:
+**The `get_context_pack` tool.** Input schema: `context_pack_id` (string, required), `params` (string — a JSON object whose keys are the parameter names from the pack's data needs), `context_pack_version` (integer, optional). The owner is bound server-side from the session's owner; the model never supplies it (an `owner_id` key in `params` is discarded). Blank parameter values are dropped. If the model omits `context_pack_version`, or sends one older than the cached catalog's, the adapter sends the catalog's version. The tool never raises; it returns a JSON text block with one of these `status` values:
 
 | `status` | Meaning |
 |----------|---------|
-| `ok` | `{"status": "ok", "context_pack_id": …, "context": <payload>}`. |
+| `ok` | `{"status": "ok", "context_pack_id": …, "context_pack_version": …, "context": <payload>}`. `context_pack_version` is present when the read was pinned to a version. |
 | `invalid_pack` | `context_pack_id` is not in the catalog (also returned if called before the catalog has been fetched). Includes `valid_pack_ids`. |
+| `pack_removed` | The pack was in an earlier catalog and is gone: a later refresh no longer lists it, or Beacon answered the read with 404/410. Includes `valid_pack_ids`; the adapter drops the pack from its cached catalog, and the instruction tells the model not to answer from anything the pack returned earlier. |
 | `invalid_version` | `context_pack_version` was not an integer. |
 | `version_expired` | The pack was republished since the catalog was fetched. Includes `requested_version`, `latest_version`, `latest`. The adapter updates its cached version and catalog so the retry (and the next catalog render) pins the new revision; the instruction tells the model to retry at most once. |
 | `not_ready` | The read failed (endpoint unavailable, timeout, no active conversation/owner, or `use_async=False`). The model is told to fall back to what it has. |
@@ -689,6 +690,7 @@ its first call.
 | `context_mode` | `str` | — | `"auto"` | Memory-behaviour switch, one of `"auto"` / `"manual"`. `"auto"` seeds fast context once at conversation-open, then the agent drives reads via the tool. `"manual"` seeds no memory (you own retrieval). Input is normalised; invalid values raise `ValueError`. See [§3.5.2](#352-memory-modes-auto--manual). |
 | `http_observer` | `Callable[[dict], Any] \| None` | — | `None` | Optional. Fired for every Beacon HTTP call (request + response) so you can surface live traffic in a UI/console or tracer. Async-mode only (ignored with a logged warning when `use_async=False`). See [§3.11](#311-http-observability). |
 | `agent_participant_variable` | `dict[str, Any] \| None` | — | `None` | **Full override** of Beacon's `AiAgentParticipant` block. Default: `{"AiAgentType": "ClaudeAgentSDK", "AiAgentVersionApiName": "v1", "AiAgentTemplateApiName": "default", "AiAgentApiName": <agent_id>}`. |
+| `context_pack_catalog_ttl_s` | `float \| None` | — | `None` | How long the context-pack catalog is reused before a mid-session refetch, in seconds. `None` (default) turns the refresh off: the catalog is fetched only when a session opens. `0` refetches every turn. A negative or non-numeric value raises `ValueError`. |
 
 **Memory mode defaults to `"auto"`.** Out of the box the adapter seeds fast context once at conversation-open and then lets the agent recall memory by calling the tools when it needs them. Set `context_mode="manual"` to seed nothing (see [§3.5.2](#352-memory-modes-auto--manual)).
 
@@ -1338,6 +1340,7 @@ No credentials and no owner go here: each call passes `auth=`. The constructor h
 | `context_mode` | no | `"auto"` | The single knob that picks a memory behavior. `"auto"` seeds fast context once per session, then the agent can call the recall tool; `"per-turn"` seeds fast context every turn; `"manual"` never auto-seeds (tools present, no recall guidance injected). Any other value raises `ValueError`. For fetch cadences these three don't cover (time-decay, topic-shift, a custom `ContextPolicy`), drive retrieval yourself with `make_context_node`. See 4.10. |
 | `ingestion_callbacks` | no | `None` | An `IngestionCallbacks` instance for per-batch ingestion observability, forwarded to each per-session manager the adapter builds. |
 | `agent_participant_variable` | no | `None` | **Full override** of Beacon's `AiAgentParticipant` block. Default: `{"AiAgentType": "LangGraph", "AiAgentVersionApiName": "v1", "AiAgentTemplateApiName": "default", "AiAgentApiName": <agent_id>}`. |
+| `context_pack_catalog_ttl_s` | no | `None` | How long the context-pack catalog is reused before a mid-session refetch, in seconds. `None` (default) turns the refresh off: the catalog is fetched only when a session opens. `0` refetches every turn. A negative or non-numeric value raises `ValueError`. |
 | `context_header` | no | `"Previous context about this customer"` | Header line on the auto-injected SystemMessage block. |
 | `context_message_id` | no | `"agentic-memory-context"` | Stable id on the injected `SystemMessage`. The `add_messages` reducer uses this id to replace (not duplicate) the block on subsequent injections. Pass `None` to opt out and get fresh ids. |
 | `context_dedupe` | no | `False` | Drop repeated `(text, type)` facts in the rendered block. |
@@ -1870,15 +1873,16 @@ Both tools resolve the session from the run's `configurable.thread_id` and the o
 
 | `status` | Meaning | Extra keys |
 |----------|---------|------------|
-| `"ok"` | Pack retrieved. | `context_pack_id`, `context` (the pack payload) |
+| `"ok"` | Pack retrieved. | `context_pack_id`, `context_pack_version` (when pinned), `context` (the pack payload) |
 | `"invalid_pack"` | `context_pack_id` is not in the advertised set (checked locally, no HTTP call). | `context_pack_id`, `valid_pack_ids`, `message` |
+| `"pack_removed"` | The pack was in an earlier catalog and is gone (a later refresh dropped it, or Beacon returned 404/410). The adapter drops it from the cached catalog. | `context_pack_id`, `valid_pack_ids`, `message` |
 | `"invalid_version"` | `context_pack_version` was not an integer (bools are rejected). | `context_pack_id`, `message` |
 | `"not_ready"` | Could not complete: no open connection for this turn (`detail` `"no open connection for this turn"`, e.g. a tool invoked outside `stream()` or after its auth was `release()`d), no active session, no resolved owner, or the request failed/timed out (`detail` is `"request failed: <ExceptionType>"` in that case). | `context_pack_id`, `message`, `detail` |
 | `"version_expired"` | The pack was republished since the catalog was read. The adapter updates its cached version so a retry pins to the new revision. | `context_pack_id`, `requested_version`, `latest_version`, `latest`, `message` |
 
-**Versioning.** When the model omits `context_pack_version` and the cached catalog carries an integer `version` for that pack, the adapter fills it in automatically. Only integer versions are surfaced in the catalog; a `null` or boolean `version` is ignored.
+**Versioning.** When the model omits `context_pack_version`, or sends one older than the integer `version` the cached catalog carries for that pack, the adapter sends the catalog's version. Only integer versions are surfaced in the catalog; a `null` or boolean `version` is ignored.
 
-**Which pack ids are valid.** `default_tools()` builds the pack tool with an empty id list, so valid ids come entirely from the server-side catalog the adapter fetches (`GET /api/v1/agentic/runtime-context-packs`) on the first `stream()` call for each `session_id` on an adapter instance; the catalog is cached on the instance. Until a catalog has been fetched (or when it is empty/failed), every id is rejected as `invalid_pack`. If you build the tool yourself with `make_get_context_pack_tool(valid_pack_ids, ...)`, your list is used only while no catalog has been fetched; once a non-empty catalog is cached it takes over.
+**Which pack ids are valid.** `default_tools()` builds the pack tool with an empty id list, so valid ids come entirely from the server-side catalog the adapter fetches (`GET /api/v1/agentic/runtime-context-packs`) on the first `stream()` call for each `session_id` on an adapter instance, and, if `context_pack_catalog_ttl_s` is set, on any later turn once the cached copy is that old; the catalog is cached on the instance. Until a non-empty catalog has been fetched, every id is rejected as `invalid_pack`. If you build the tool yourself with `make_get_context_pack_tool(valid_pack_ids, ...)`, your list is used only until the first non-empty catalog is fetched. From then on the server catalog decides, even if a later refresh comes back empty (every pack unpublished): your list does not come back.
 
 **Catalog and instruction injection.** Every `stream()` turn prepends `SystemMessage(id="agentic-context-pack-list")` containing the context-pack instruction and the catalog (`[Available context packs]\n<json>`). The instruction is the server-published prompt (`GET /api/v1/agentic/prompts/system/context_pack_instruction`) fetched on a session's first turn and pinned for that session; a miss or failure pins the bundled `CONTEXT_PACK_INSTRUCTION` instead. After a fetch error, new sessions skip the fetch and use the bundled text for 10 seconds. `await adapter.get_context_pack_instruction(session_id)` returns the text pinned for a session (most integrations never need to call it); with no retrieval client it returns the bundled text without pinning.
 
@@ -2193,6 +2197,7 @@ adapter = GoogleAdkAdapter(
 | `context_mode` | `"auto" \| "manual"` | — | `"auto"` | `"auto"`: seed fast profile context once at conversation-open. `"manual"`: inject no profile context (the recall tool and context-pack catalog are still present; you control prompting). Any other value — including `"per-turn"` — raises `ValueError("context_mode must be one of 'auto' or 'manual'; got …")` |
 | `http_observer` | `HttpObserver \| None` | — | `None` | Optional callback that receives redacted Beacon request/response summaries — see [§5.9](#59-http-observability) |
 | `agent_participant_variable` | `dict[str, Any] \| None` | — | `None` | **Full override** of Beacon's `AiAgentParticipant` block. Default: `{"AiAgentType": "GoogleADK", "AiAgentVersionApiName": "v1", "AiAgentTemplateApiName": "default", "AiAgentApiName": <agent_id>}`. |
+| `context_pack_catalog_ttl_s` | `float \| None` | — | `None` | How long the context-pack catalog is reused before a mid-session refetch, in seconds. `None` (default) turns the refresh off: the catalog is fetched only when a session opens. `0` refetches every turn. A negative or non-numeric value raises `ValueError`. |
 
 `adapter.owner_id` is a read-only property: the owner of the turn running in the current asyncio task (the bound auth's owner), `None` outside a turn.
 
@@ -2693,13 +2698,14 @@ It returns one of these `status` values and never raises:
 
 | `status` | When |
 |----------|------|
-| `ok` | Success: `{"status": "ok", "context_pack_id", "context": <Beacon payload>}` |
+| `ok` | Success: `{"status": "ok", "context_pack_id", "context_pack_version" (when pinned), "context": <Beacon payload>}` |
 | `invalid_pack` | The id is not in the allowed set. Includes `valid_pack_ids` (sorted) and a message; no Beacon call is made |
+| `pack_removed` | The pack was in an earlier catalog and is gone (a later refresh dropped it, or Beacon returned 404/410). Includes `valid_pack_ids`; the pack is dropped from the cached catalog |
 | `invalid_version` | `context_pack_version` was not an integer |
 | `version_expired` | The pack was republished since the catalog was read. Includes `requested_version`, `latest_version` and `latest` (the new description); the adapter updates its cached version so a retry uses the new one |
 | `not_ready` | Any failure: client/auth init failed, no active conversation or owner, or the request failed or timed out (the `detail` field carries only the reason or the exception type) |
 
-**Catalog injection (via `before_model`).** At conversation-open the adapter reads the agent's authorised packs (`GET /api/v1/agentic/runtime-context-packs`, filtered by `agent_id`) and caches the result on the adapter (it is refetched at every conversation-open; a failed fetch keeps the previous catalog and logs a warning). On every model call it then appends two things to the system instruction, unless the instruction already contains an `[Available context packs]` block:
+**Catalog injection (via `before_model`).** At conversation-open the adapter reads the agent's authorised packs (`GET /api/v1/agentic/runtime-context-packs`, filtered by `agent_id`) and caches the result on the adapter (it is refetched at every conversation-open, and, if `context_pack_catalog_ttl_s` is set, on any model call once the cached copy is that old; a failed fetch keeps the previous catalog, logs a warning, and waits a full interval before retrying). On every model call it then appends two things to the system instruction, unless the instruction already contains an `[Available context packs]` block:
 
 1. the context-pack instruction — only when at least one pack is advertised, and skipped if your own prompt already contains it;
 2. the catalog block: `[Available context packs]` followed by JSON of `{pack_id: {"description", "dataNeeds": [...], "version"?}}`. `version` is included only when the server reports an integer version. With no packs, the block is `[Available context packs]` followed by `{}` — it is present in both `"auto"` and `"manual"` modes.
@@ -2709,7 +2715,7 @@ It returns one of these `status` values and never raises:
 **Versioning.** The instruction and the tool description tell the model to pass a catalog entry's `version` as `context_pack_version`. The adapter backs this up: it fills the version in when the model omits it, rejects non-integers, and handles `version_expired` as above (the model may retry once with `latest_version`).
 
 **`valid_pack_ids` fallback.** `make_get_context_pack_tool(valid_pack_ids, *, param_defaults=None, timeout=60.0)`:
-- `valid_pack_ids` is only a fallback allow-list: it is used **only when the fetched catalog is empty** (for example the catalog fetch failed, or no packs are published). Once a non-empty catalog has been fetched, the catalog decides and `valid_pack_ids` is ignored. `default_tools()` passes `[]`, so with an empty catalog every id is rejected as `invalid_pack`.
+- `valid_pack_ids` is only a fallback allow-list: it is used **only until the first non-empty catalog is fetched** (for example while the catalog fetch fails, or before any pack is published). Once a non-empty catalog has been fetched, the catalog decides and `valid_pack_ids` is ignored, even if a later refresh comes back empty. `default_tools()` passes `[]`, so with an empty catalog every id is rejected as `invalid_pack`.
 - `param_defaults` are fixed `params` merged into every call; a key the model also sends overrides the default, and a blank model value drops the key (default included).
 - `timeout` is the per-call HTTP timeout for the pack read, default `CONTEXT_PACK_TIMEOUT_S` (60.0 s), independent of the 10 s default used for other reads.
 
@@ -2914,6 +2920,7 @@ The constructor takes **no credentials** and makes no network call. Every Beacon
 | `use_async` | `bool` | — | `True` | `True` → async clients (required for `instructions_provider`, `run_hooks`, and the pack tool). `False` → sync clients; see [§6.8](#68-sync-vs-async-use_async). |
 | `context_mode` | `str` | — | `"auto"` | `"auto"` or `"manual"` ([§6.4.2](#642-memory-modes-auto--manual)). Input is lower-cased and `_`/space become `-`, so `" AUTO "` works. Anything else raises `ValueError`. |
 | `agent_participant_variable` | `dict[str, Any] \| None` | — | `None` | **Full override** of Beacon's `AiAgentParticipant` block. Default: `{"AiAgentType": "OpenAI", "AiAgentVersionApiName": "v1", "AiAgentTemplateApiName": "default", "AiAgentApiName": <agent_id>}`. |
+| `context_pack_catalog_ttl_s` | `float \| None` | — | `None` | How long the context-pack catalog is reused before a mid-session refetch, in seconds. `None` (default) turns the refresh off: the catalog is fetched only when a session opens. `0` refetches every turn. A negative or non-numeric value raises `ValueError`. |
 
 **Validation errors:** an invalid `context_mode` raises `ValueError("context_mode must be one of ('auto', 'manual'); got '<value>'.")`.
 
@@ -3014,7 +3021,7 @@ def instructions_provider(base: str, session_id: str, owner_id: str | None = Non
 Returns the dynamic-instructions callable the Agents SDK re-invokes on every turn. Behaviour:
 
 1. **At call time:** raises `RuntimeError("OpenAIAdapter.instructions_provider() requires use_async=True; the Agents SDK instructions callable is async-only.")` if `use_async=False`; requires `auth=` and checks the owner (so a missing auth or owner error raises `ValueError` here, a released auth `RuntimeError`, without a token exchange). If the auth is released later, each turn logs a warning and returns `base` alone.
-2. **First turn of each `session_id`** (adapter-wide gate): fetches the agent's context-pack catalog from Beacon on that auth's connection and publishes it ([§6.7](#67-context-packs)). The gate is marked *before* the fetch, so a failed fetch is **not retried** for that session (a warning is logged).
+2. **First turn of each `session_id`** (adapter-wide gate), **and, if `context_pack_catalog_ttl_s` is set, any turn once the cached catalog is that old**: fetches the agent's context-pack catalog from Beacon on that auth's connection and publishes it ([§6.7](#67-context-packs)). Both gates are marked *before* the fetch, so a failed fetch is retried only after another full interval (a warning is logged).
 3. **Every turn** it returns the parts joined with a blank line (`"\n\n"`), in this order:
    `base` → context-pack instruction → `[Available context packs]` block.
    - `base` is omitted if empty.
@@ -3118,8 +3125,8 @@ A context pack is a named, server-defined bundle of structured data needs the ag
 **`valid_pack_ids` seeding and fallback semantics**
 
 - `make_get_context_pack_tool(valid_pack_ids, ...)` (and `default_tools(..., valid_pack_ids=...)`) **eagerly publishes** the ids as the allowed set if none is set yet, so a tools-only integration (no `instructions_provider`) already works. Those entries have empty `description` / `dataNeeds` and no `version`.
-- A **successful, non-empty server catalog** (fetched by `instructions_provider` on a session's first turn) **replaces** the allowed set and the block. `valid_pack_ids` is therefore a fallback, **not a filter** — server pack ids you didn't list become callable.
-- An **empty** server catalog, or a **failed** fetch, degrades to the pinned ids (a failed fetch leaves an already-populated set untouched). With no pinned ids the block is `[Available context packs]\n{}` and the tool rejects every id.
+- A **successful, non-empty server catalog** (fetched by `instructions_provider` on a session's first turn, and, if `context_pack_catalog_ttl_s` is set, again once the cached copy is that old) **replaces** the allowed set and the block. `valid_pack_ids` is therefore a fallback, **not a filter** — server pack ids you didn't list become callable.
+- The pinned ids apply only **until the first non-empty server catalog**. Before that, an empty catalog or a failed fetch leaves the pinned ids in place; with no pinned ids the block is `[Available context packs]\n{}` and the tool rejects every id. After it, the server catalog is authoritative: a failed fetch keeps the last server catalog, and an empty one (every pack unpublished) leaves no callable packs. The pinned ids do not come back.
 - The catalog and allowed set are **per agent (adapter-wide)**, shared by every user and session: the latest successful fetch wins for all of them.
 - **One pinned set per adapter.** Calling `make_get_context_pack_tool` / `default_tools` again with a *different* `valid_pack_ids` list (list equality — order matters; an omitted list counts as `[]`) raises `RuntimeError("make_get_context_pack_tool was already called on this adapter with pinned ids [...]; a second call with [...] would change the pinned catalog under the first tool. Build a second OpenAIAdapter instance for a second pack tool.")`. (The check only applies once a non-empty list has been pinned; a first call with `[]`/omitted does not lock anything.) In a per-request/per-session setup, pass the **same** `valid_pack_ids` every time.
 
@@ -3129,13 +3136,14 @@ A context pack is a named, server-defined bundle of structured data needs the ag
 |----------|------|--------------|
 | `invalid_version` | `context_pack_version` is not an integer (bool counts as invalid) | `context_pack_id`, `message` |
 | `invalid_pack` | `context_pack_id` not in the allowed set (no server call is made) | `context_pack_id`, `valid_pack_ids` (sorted), `message` |
+| `pack_removed` | The pack was in an earlier server catalog and is gone (a later refresh dropped it, or Beacon returned 404/410); it is dropped from the cached catalog | `context_pack_id`, `valid_pack_ids` (sorted), `message` |
 | `not_ready` | adapter is `use_async=False`; no session bound to the tool; request raised (timeout, endpoint not deployed, auth error…) | `context_pack_id`, `message`, `detail` (e.g. `"request failed: <ExceptionTypeName>"` — only the exception type, never its text) |
 | `version_expired` | the pack was republished since the catalog was read | `context_pack_id`, `requested_version`, `latest_version`, `latest` (new pack description), `message` |
-| `ok` | success | `context_pack_id`, `context` (the Beacon payload) |
+| `ok` | success | `context_pack_id`, `context_pack_version` (when pinned), `context` (the Beacon payload) |
 
 - **Owner errors degrade the pack tool:** a tool whose `auth=` was released, or that has no session for the owner yet, returns `not_ready`, like `recall_customer_context`. Build the tool with the same `auth=` as the session.
 - **Owner and params:** the owner is taken from the tool's `auth=`, never from the model; an `owner_id` key in the model's `params` is stripped. `params` is a JSON-object **string**; blank values are dropped.
-- **Versioning auto-fill:** if the model omits `context_pack_version` and the cached catalog has an integer version for that pack, the tool fills it in before calling Beacon. On `version_expired`, the cached version is updated to `latest_version` (or dropped if Beacon reports none) and the cached catalog block is patched, so the retry — and later `instructions_provider` turns — use the fresh version. The patched block is adapter-wide.
+- **Versioning auto-fill:** if the model omits `context_pack_version`, or sends one older than the cached catalog's integer version for that pack, the tool sends the catalog's version. On `version_expired`, the cached version is updated to `latest_version` (or dropped if Beacon reports none) and the cached catalog block is patched, so the retry — and later `instructions_provider` turns — use the fresh version. The patched block is adapter-wide.
 - Packs published by the server are the source of truth; pack ids in this guide's examples are placeholders.
 
 ### 6.8 Sync vs async (`use_async`)
@@ -3353,7 +3361,7 @@ In implicit mode `stream()` builds a `FoundryContextProvider` itself, runs its `
 | Item | When | How |
 |---|---|---|
 | FAST profile context (`[Cross-session context]` block with one `- <entry>` line per `userContext` entry) | First turn for a `session_id` on this adapter instance only (tracked in memory) | `get_context()` is called and, if it yields any entries, they are added to that run's instructions. Not re-added on later turns; the model reaches for more through `recall_customer_context` |
-| Context-pack catalog (the `[Available context packs]` block) | Fetched on the first turn for a `session_id` on this adapter instance, on that user's connection; the block is added to the run's instructions on **every** turn | `get_context_pack_list` from Beacon for this `agent_id`. If the fetch fails, the previously cached catalog is kept (initially an empty `{}` block and no valid pack ids). The catalog is per agent: one cache shared by every user and session of the adapter, so the most recent session start wins |
+| Context-pack catalog (the `[Available context packs]` block) | Fetched on the first turn for a `session_id` on this adapter instance, on that user's connection, and, if `context_pack_catalog_ttl_s` is set, on any later turn once the cached copy is that old; the block is added to the run's instructions on **every** turn | `get_context_pack_list` from Beacon for this `agent_id`. If the fetch fails, the previously cached catalog is kept (initially an empty `{}` block and no valid pack ids). The catalog is per agent: one cache shared by every user and session of the adapter, so the most recent session start wins |
 | Context-pack instruction | Every turn, **only when the catalog has at least one pack** and the instruction is not already present in your agent's own instructions | Server-published prompt (`GET /api/v1/agentic/prompts/system/context_pack_instruction`) pinned per session on first use; a miss or error pins the bundled `CONTEXT_PACK_INSTRUCTION` for that session. Placed before the catalog block |
 
 **What is ingested, and when.** Exactly one `add_entries` flow per turn: after the turn, the adapter calls `manager.ingest(records)` (non-blocking, with core retries) and then `manager.flush()`, which waits (up to 20 s, best effort) for the background delivery to finish. The manager stays open for the next turn. `end_session` / `release` / `close()` drain it.
@@ -3397,6 +3405,7 @@ Everything after `agent_id` is keyword-only. The constructor takes **no credenti
 | `dataspace` | `str` | - | `"default"` | Beacon dataspace name. **Not read from any environment variable** (`CDP_DATASPACE` is ignored here); pass it explicitly if your org does not use `"default"` |
 | `owner_type` | `str \| None` | - | `None` | Owner type sent with retrieval and lifecycle requests. If `None`, each call uses its auth's default (`"employee"` for `UserContextAuth`, `"individual"` for `ContextAuth` / `ApiKeyAuth`). A non-`None` value always wins |
 | `agent_participant_variable` | `dict[str, Any] \| None` | - | `None` | **Full override** of Beacon's `AiAgentParticipant` block. Default: `{"AiAgentType": "MicrosoftAgentFramework", "AiAgentVersionApiName": "v1", "AiAgentTemplateApiName": "default", "AiAgentApiName": <agent_id>}` |
+| `context_pack_catalog_ttl_s` | `float \| None` | - | `None` | How long the context-pack catalog is reused before a mid-session refetch, in seconds. `None` (default) turns the refresh off: the catalog is fetched only when a session opens. `0` refetches every turn. A negative or non-numeric value raises `ValueError`. |
 
 Not available on this adapter: `context_mode`, `http_observer`, `callbacks`, `set_owner`, `hooks()`/`apply()`, `register_shutdown()`.
 
@@ -3557,7 +3566,7 @@ The body of the `recall_customer_context` tool. Calls `get_context()` and return
 async def get_context_pack_list(*, auth: PerCallAuth | None = None) -> dict | None
 ```
 
-Fetches this agent's context-pack catalog from Beacon (`contextPacks` list) on `auth`'s connection. Returns `None` on failure or without `auth=`. It **does not** update the adapter's cached catalog or valid ids; only the first turn of a session does that.
+Fetches this agent's context-pack catalog from Beacon (`contextPacks` list) on `auth`'s connection. Returns `None` on failure or without `auth=`. It **does not** update the adapter's cached catalog or valid ids; only the per-turn catalog refresh (a session's first turn, or once the cache is older than `context_pack_catalog_ttl_s`, if set) does that.
 
 ---
 
@@ -3582,12 +3591,13 @@ The body of the `get_context_pack` tool; you can also call it directly. It never
 
 | `status` | Meaning | Extra keys |
 |---|---|---|
-| `"ok"` | Pack retrieved | `context_pack_id`, `context` (the Beacon payload) |
+| `"ok"` | Pack retrieved | `context_pack_id`, `context_pack_version` (when pinned), `context` (the Beacon payload) |
 | `"invalid_pack"` | `context_pack_id` is not in the allowed set | `context_pack_id`, `valid_pack_ids` (sorted), `message` |
+| `"pack_removed"` | The pack was in an earlier catalog and is gone (a later refresh dropped it, or Beacon returned 404/410); it is dropped from the cached catalog | `context_pack_id`, `valid_pack_ids` (sorted), `message` |
 | `"version_expired"` | The pack was republished since the catalog the agent saw | `context_pack_id`, `requested_version`, `latest_version`, `latest`, `message`. The cached catalog is patched so the next call uses the new version |
 | `"not_ready"` | The call can't be routed (no `auth=`, a released auth, another owner's session), or the request failed | `context_pack_id`, `message`, `detail` |
 
-Details: `params` is a dict or a JSON-object string; blank values are dropped, and an `owner_id` key in `params` is removed (the owner always comes from the auth). `param_defaults` apply first, `params` override them, and blank values are dropped after the merge (so a blank model value removes the default too). If `context_pack_version` is `None` and the cached catalog has an integer version for the pack, that version is sent automatically.
+Details: `params` is a dict or a JSON-object string; blank values are dropped, and an `owner_id` key in `params` is removed (the owner always comes from the auth). `param_defaults` apply first, `params` override them, and blank values are dropped after the merge (so a blank model value removes the default too). If `context_pack_version` is `None` or older than the cached catalog's integer version for the pack, the catalog's version is sent instead.
 
 ---
 
@@ -3673,7 +3683,7 @@ User-message records are tagged with the turn's owner as `participant_id`; agent
 Catalog, instruction, and the `get_context_pack` tool are wired automatically by `run`/`stream`/the provider; nothing extra is needed (see 7.3 for when each is fetched).
 
 - Pack ids come from Beacon's catalog for your `agent_id`; do not invent them. Examples in this guide use `"<your-pack-id>"`.
-- **Valid ids for the automatic tool** are the adapter's cached catalog (per agent, shared by every user) as of the start of the turn (refetched on the first turn of each new `session_id`), copied so a concurrent session refreshing the shared cache cannot change it mid-turn. If the catalog is empty or its fetch failed, every pack id is rejected as `invalid_pack`.
+- **Valid ids for the automatic tool** are the adapter's cached catalog (per agent, shared by every user) as of the start of the turn (refetched on the first turn of each new `session_id`, and, if `context_pack_catalog_ttl_s` is set, on any turn once the cache is that old), copied so a concurrent session refreshing the shared cache cannot change it mid-turn. If the catalog is empty or its fetch failed, every pack id is rejected as `invalid_pack`.
 - **`valid_pack_ids` replaces the catalog** when you build the tool yourself:
 
 ```python

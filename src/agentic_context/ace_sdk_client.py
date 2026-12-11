@@ -15,6 +15,7 @@ import copy
 import inspect
 import json
 import logging
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,7 +31,17 @@ from .retrieval import (
     CONTEXT_PACK_LIST_MARKER,
     CONTEXT_PACK_TIMEOUT_S,
     RetrievalClient,
+    catalog_is_stale,
     context_pack_params,
+    is_pack_removed_error,
+    pack_ok_result,
+    pack_removed_result,
+    pack_republished_notice,
+    patch_pack_version_in_catalog,
+    remove_pack_from_catalog,
+    resolve_pack_version,
+    validate_catalog_ttl,
+    version_mismatch_entry,
 )
 from .session import SessionManager
 
@@ -129,16 +140,28 @@ def _is_user_auth(auth: Any) -> bool:
     )
 
 
-def _pack_catalog_map(packs: list[Any]) -> dict[str, Any]:
-    """Build the same pack id → {description, dataNeeds} map adapters inject."""
+def _pack_catalog_map(
+    packs: list[Any], previous_versions: dict[str, int] | None = None,
+) -> tuple[dict[str, Any], dict[str, int]]:
+    """Build the pack id → catalog entry map adapters inject, plus versions.
+
+    Entries match :func:`~agentic_context.retrieval.parse_context_pack_catalog`:
+    ``description``, ``dataNeeds``, an int ``version`` when the server has one
+    (null and bool are left out), and a republish ``notice`` when that version
+    went up since ``previous_versions``. Unlike the adapters' parser this one
+    skips malformed packs rather than raising.
+    """
+    previous_versions = previous_versions or {}
     catalog: dict[str, Any] = {}
+    versions: dict[str, int] = {}
     for pack in packs:
         if not isinstance(pack, dict):
             continue
         pack_id = pack.get("contextPackId") or pack.get("id") or pack.get("name")
         if not pack_id:
             continue
-        catalog[str(pack_id)] = {
+        pack_id = str(pack_id)
+        entry: dict[str, Any] = {
             "description": pack.get("description") or "",
             "dataNeeds": [
                 {
@@ -150,7 +173,26 @@ def _pack_catalog_map(packs: list[Any]) -> dict[str, Any]:
                 if isinstance(need, dict)
             ],
         }
-    return catalog
+        version = pack.get("version")
+        if isinstance(version, int) and not isinstance(version, bool):
+            entry["version"] = version
+            versions[pack_id] = version
+            notice = pack_republished_notice(previous_versions.get(pack_id), version)
+            if notice:
+                entry["notice"] = notice
+        catalog[pack_id] = entry
+    return catalog, versions
+
+
+def _coerce_pack_version(value: Any) -> int | None:
+    """Model-supplied ``context_pack_version`` as an int, else None."""
+    if isinstance(value, bool) or value in (None, ""):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip().lstrip("-").isdigit():
+        return int(value.strip())
+    return None
 
 
 class AgentContextClient:
@@ -163,7 +205,17 @@ class AgentContextClient:
     instance. Pass ``conversation_id`` to target a specific open conversation.
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        context_pack_catalog_ttl_s: float | None = None,
+    ) -> None:
+        """``context_pack_catalog_ttl_s``: seconds a conversation reuses its
+        context-pack catalog before ``ace_get_context_pack`` refetches it.
+        ``None`` (default) reads the catalog once, at conversation start;
+        ``0`` refetches on every pack call.
+        """
+        self._catalog_ttl_s = validate_catalog_ttl(context_pack_catalog_ttl_s)
         self._auth: ContextAuth | UserContextAuth | None = None
         self._client: IngestionClient | None = None
         self._retrieval: RetrievalClient | None = None
@@ -172,6 +224,15 @@ class AgentContextClient:
         # Per conversation: set of allowed pack ids, or None if pack-list skipped
         self._allowed_packs: dict[str, set[str] | None] = {}
         self._pack_catalog_text: dict[str, str] = {}
+        # Per conversation: pack id -> newest catalog version the client knows
+        # (from the catalog, or a version_expired reply). Pack reads pin to it.
+        self._pack_versions: dict[str, dict[str, int]] = {}
+        # Per conversation: monotonic time of the last catalog fetch attempt.
+        # Absent when the seed opted out of the pack list (no refresh then).
+        self._catalog_fetched_at: dict[str, float] = {}
+        # Per conversation: packs that were in the catalog and are now gone
+        # (dropped from a refresh, or 404/410 on read) → status=pack_removed.
+        self._removed_packs: dict[str, set[str]] = {}
         # Seeded start payload (context + catalog) for idempotent start_conversation
         self._seed_payload: dict[str, dict[str, Any]] = {}
         # Open turn interaction_id until the next user message
@@ -197,6 +258,9 @@ class AgentContextClient:
         self._initial_context_done.clear()
         self._allowed_packs.clear()
         self._pack_catalog_text.clear()
+        self._pack_versions.clear()
+        self._catalog_fetched_at.clear()
+        self._removed_packs.clear()
         self._seed_payload.clear()
         self._turn_interaction.clear()
         self._active_conversation = None
@@ -474,12 +538,17 @@ class AgentContextClient:
         catalog: dict[str, Any] = {}
         catalog_failed = False
         if include_pack_list:
+            self._catalog_fetched_at[conversation_id] = time.monotonic()
             try:
                 pack_list = self._retrieval.get_context_pack_list(self._agent_id)
                 packs = pack_list.get("contextPacks") or []
-                catalog = _pack_catalog_map(packs)
+                catalog, versions = _pack_catalog_map(
+                    packs, self._pack_versions.get(conversation_id),
+                )
+                self._pack_versions[conversation_id] = versions
             except Exception as e:
                 catalog_failed = True
+                self._pack_versions.pop(conversation_id, None)
                 logger.warning(
                     "get_context_pack_list failed during seed [agent=%s]: %s: %s",
                     self._agent_id,
@@ -780,11 +849,17 @@ class AgentContextClient:
         *,
         pack_id: str | None = None,
         params: Any = None,
+        context_pack_version: Any = None,
     ) -> dict[str, Any]:
         """Fetch one context pack. Requires an open conversation.
 
-        Returns ``ok`` / ``invalid_pack`` / ``not_ready``. Pass only catalog-
-        declared keys in ``params``.
+        Returns ``ok`` / ``invalid_pack`` / ``pack_removed`` /
+        ``version_expired`` / ``not_ready``. Pass only catalog-declared keys in
+        ``params``. Refetches the pack catalog first once it is older than
+        ``context_pack_catalog_ttl_s``. The read is pinned to the newest
+        version the client knows for the pack (or ``context_pack_version``
+        when that is newer), and an ``ok`` result carries the
+        ``context_pack_version`` it was pinned to.
         """
         self._require_ready()
         conversation_id = self._resolve_conversation(conversation_id)
@@ -797,7 +872,13 @@ class AgentContextClient:
         if not pid:
             raise ValueError("context_pack_id (or pack_id) is required")
 
+        self._maybe_refresh_catalog(conversation_id)
         allowed = self._allowed_packs.get(conversation_id)
+        removed = self._removed_packs.get(conversation_id, set())
+        if pid in removed:
+            return pack_removed_result(
+                pid, (allowed or set()) - removed, conversation_id=conversation_id,
+            )
         if allowed is not None and pid not in allowed:
             return {
                 "status": "invalid_pack",
@@ -816,6 +897,11 @@ class AgentContextClient:
         assert self._owner_type is not None
 
         sent = context_pack_params(params, "", {})
+        version = resolve_pack_version(
+            _coerce_pack_version(context_pack_version),
+            self._pack_versions.get(conversation_id, {}).get(pid),
+        )
+        pin = {} if version is None else {"context_pack_version": version}
         try:
             data = self._retrieval.get_context_pack(
                 conversation_id,
@@ -825,8 +911,18 @@ class AgentContextClient:
                 params=sent,
                 owner_type=self._owner_type,
                 timeout=CONTEXT_PACK_TIMEOUT_S,
+                **pin,
             )
         except Exception as e:
+            if is_pack_removed_error(e):
+                logger.info("get_context_pack %r gone on the server", pid)
+                self._forget_pack(conversation_id, pid)
+                return pack_removed_result(
+                    pid,
+                    (self._allowed_packs.get(conversation_id) or set())
+                    - self._removed_packs[conversation_id],
+                    conversation_id=conversation_id,
+                )
             logger.warning(
                 "get_context_pack %r failed: %s", pid, type(e).__name__, exc_info=True,
             )
@@ -842,12 +938,34 @@ class AgentContextClient:
                 "detail": f"request failed: {type(e).__name__}",
             }
 
+        mismatch = version_mismatch_entry(data) if version is not None else None
+        if mismatch is not None:
+            logger.info(
+                "get_context_pack %r version_expired (requested=%s, latest=%s)",
+                pid, version, mismatch["version"],
+            )
+            self._patch_pack_version(conversation_id, pid, mismatch["version"])
+            return {
+                "status": "version_expired",
+                "conversation_id": conversation_id,
+                "context_pack_id": pid,
+                "requested_version": version,
+                "latest_version": mismatch["version"],
+                "latest": mismatch["entry"],
+                "message": (
+                    "The pack has been republished since this agent saw the "
+                    "catalog. Review the `latest` description, then retry "
+                    "ace_get_context_pack with context_pack_version="
+                    "latest_version if the new data needs still cover your plan."
+                ),
+            }
+
+        ok = pack_ok_result(pid, data, version)
         return {
-            "status": "ok",
+            "status": ok.pop("status"),
             "conversation_id": conversation_id,
-            "context_pack_id": pid,
+            **ok,
             "params": sent,
-            "context": data,
         }
 
     # ─── Host reads: list / load conversations ───────────────────
@@ -984,6 +1102,113 @@ class AgentContextClient:
         return fn(**cleaned)
 
     # ─── internals ────────────────────────────────────────────────
+
+    def _maybe_refresh_catalog(self, conversation_id: str) -> None:
+        """Refetch the pack catalog once the cached copy passes its TTL.
+
+        Packs added, removed, or republished mid-conversation then reach the
+        allowlist and ``pack_catalog_text``. A failed refetch keeps the cached
+        catalog and waits a full TTL before trying again.
+        """
+        fetched_at = self._catalog_fetched_at.get(conversation_id)
+        if fetched_at is None or not catalog_is_stale(fetched_at, self._catalog_ttl_s):
+            return
+        self._catalog_fetched_at[conversation_id] = time.monotonic()
+        assert self._retrieval is not None
+        assert self._agent_id is not None
+        try:
+            pack_list = self._retrieval.get_context_pack_list(self._agent_id)
+            catalog, versions = _pack_catalog_map(
+                pack_list.get("contextPacks") or [],
+                self._pack_versions.get(conversation_id),
+            )
+        except Exception as e:
+            logger.warning(
+                "get_context_pack_list refresh failed [agent=%s]: %s: %s",
+                self._agent_id, type(e).__name__, e,
+            )
+            return
+        new_ids = set(catalog)
+        previous = self._allowed_packs.get(conversation_id) or set()
+        removed = self._removed_packs.get(conversation_id, set())
+        self._removed_packs[conversation_id] = (removed | (previous - new_ids)) - new_ids
+        self._allowed_packs[conversation_id] = new_ids
+        self._pack_versions[conversation_id] = versions
+        catalog_text = f"{CONTEXT_PACK_LIST_MARKER}\n{json.dumps(catalog)}"
+        self._pack_catalog_text[conversation_id] = catalog_text
+        self._update_seed_catalog(conversation_id, catalog, catalog_text)
+
+    def _update_seed_catalog(
+        self, conversation_id: str, catalog: dict[str, Any], catalog_text: str,
+    ) -> None:
+        """Keep the cached ``start_conversation`` payload in step with the live
+        catalog, so a reconnect to an open conversation never advertises a
+        pack the tool would reject (or omits one it would accept)."""
+        seed = self._seed_payload.get(conversation_id)
+        if seed is None:
+            return
+        seed["pack_ids"] = sorted(catalog)
+        seed["pack_catalog"] = catalog
+        seed["pack_catalog_text"] = catalog_text
+        seed["system_prompt_suffix"] = (
+            f"{CONTEXT_PACK_INSTRUCTION}\n\n{catalog_text}\n\n{_CONTEXT_GUIDANCE}"
+        )
+
+    def _forget_pack(self, conversation_id: str, pack_id: str) -> None:
+        """Drop a pack the server reported gone from this conversation's catalog."""
+        allowed = self._allowed_packs.get(conversation_id)
+        if allowed is not None:
+            allowed.discard(pack_id)
+        self._pack_versions.get(conversation_id, {}).pop(pack_id, None)
+        if conversation_id in self._pack_catalog_text:
+            self._pack_catalog_text[conversation_id] = remove_pack_from_catalog(
+                self._pack_catalog_text[conversation_id], pack_id,
+            )
+        self._removed_packs.setdefault(conversation_id, set()).add(pack_id)
+        seed = self._seed_payload.get(conversation_id)
+        if seed is not None:
+            catalog = {
+                pid: entry for pid, entry in (seed.get("pack_catalog") or {}).items()
+                if pid != pack_id
+            }
+            self._update_seed_catalog(
+                conversation_id, catalog,
+                self._pack_catalog_text.get(conversation_id)
+                or f"{CONTEXT_PACK_LIST_MARKER}\n{json.dumps(catalog)}",
+            )
+
+    def _patch_pack_version(
+        self, conversation_id: str, pack_id: str, latest: int | None,
+    ) -> None:
+        """Record the version a ``version_expired`` reply reported.
+
+        The next read pins to it, and the catalog text and reconnect seed show
+        it, so the model is not sent back to the stale revision. With no
+        current revision (``latest`` None) the pin is dropped.
+        """
+        versions = self._pack_versions.setdefault(conversation_id, {})
+        if isinstance(latest, int) and not isinstance(latest, bool):
+            versions[pack_id] = latest
+        else:
+            versions.pop(pack_id, None)
+        if conversation_id in self._pack_catalog_text:
+            self._pack_catalog_text[conversation_id] = patch_pack_version_in_catalog(
+                self._pack_catalog_text[conversation_id], pack_id, latest,
+            )
+        seed = self._seed_payload.get(conversation_id)
+        if seed is not None:
+            catalog = copy.deepcopy(seed.get("pack_catalog") or {})
+            entry = catalog.get(pack_id)
+            if isinstance(entry, dict):
+                if versions.get(pack_id) is not None:
+                    entry["version"] = versions[pack_id]
+                else:
+                    entry.pop("version", None)
+            self._update_seed_catalog(
+                conversation_id, catalog,
+                self._pack_catalog_text.get(conversation_id)
+                or f"{CONTEXT_PACK_LIST_MARKER}\n{json.dumps(catalog)}",
+            )
 
     def _resolve_conversation(self, conversation_id: str | None) -> str:
         cid = (conversation_id or "").strip() or self._active_conversation

@@ -81,7 +81,6 @@ import dataclasses
 import importlib
 import importlib.util
 import inspect
-import json
 import logging
 import os
 import threading
@@ -104,8 +103,16 @@ from agentic_context import (
 from agentic_context.retrieval import (
     CONTEXT_PACK_VERSION_GUIDANCE,
     SessionPrompt,
+    catalog_is_stale,
     context_pack_params,
+    is_pack_removed_error,
+    pack_ok_result,
+    pack_removed_result,
+    parse_context_pack_catalog,
     patch_pack_version_in_catalog,
+    remove_pack_from_catalog,
+    resolve_pack_version,
+    validate_catalog_ttl,
     version_mismatch_entry,
 )
 from agentic_context._connections import (
@@ -146,6 +153,40 @@ class _PackCatalog:
     pack_ids: set[str] = dataclasses.field(default_factory=set)
     pack_list: str = _EMPTY_PACK_LIST
     pack_versions: dict[str, int] = dataclasses.field(default_factory=dict)
+    # Packs that were in the catalog and are now gone (dropped from a
+    # refreshed catalog, or reported 404/410 by the pack read). The tool
+    # answers these with status=pack_removed instead of invalid_pack.
+    removed_pack_ids: set[str] = dataclasses.field(default_factory=set)
+    # Monotonic time of the last catalog fetch attempt (None = never).
+    fetched_at: float | None = None
+
+    def is_stale(self, ttl_s: float | None) -> bool:
+        """True when a mid-session refetch is due (never when ``ttl_s`` is None)."""
+        return catalog_is_stale(self.fetched_at, ttl_s)
+
+    def apply(self, fetched: dict[str, Any]) -> None:
+        """Replace the catalog with a fetched pack list (``{"contextPacks": [...]}``).
+
+        Raises on a malformed or ``None`` response, leaving the catalog as it
+        was. A pack listed before and missing now is remembered as removed;
+        one that reappears is cleared from the removed set.
+        """
+        pack_ids, pack_list, pack_versions = parse_context_pack_catalog(
+            fetched, self.pack_versions,
+        )
+        self.removed_pack_ids = (
+            self.removed_pack_ids | (self.pack_ids - pack_ids)
+        ) - pack_ids
+        self.pack_ids = pack_ids
+        self.pack_list = pack_list
+        self.pack_versions = pack_versions
+
+    def forget(self, pack_id: str) -> None:
+        """Drop a pack the server reported gone (404/410) from the catalog."""
+        self.pack_ids.discard(pack_id)
+        self.pack_versions.pop(pack_id, None)
+        self.pack_list = remove_pack_from_catalog(self.pack_list, pack_id)
+        self.removed_pack_ids.add(pack_id)
 
 # The framework SDK this adapter drives. It is NOT a dependency of
 # agentic-context (you already run Claude); it is imported lazily inside the
@@ -255,6 +296,9 @@ class ClaudeAdapter:
         agent_participant_variable: Full-override for Beacon's
             ``AiAgentParticipant`` label. Defaults to
             ``AiAgentType="ClaudeAgentSDK"`` + the adapter's ``agent_id``.
+        context_pack_catalog_ttl_s: Seconds the context-pack catalog is
+            reused before a mid-session refetch. ``None`` (default) fetches
+            it only when a session opens; ``0`` refetches every turn.
     """
 
     capabilities = Capabilities(working=True, persistent=False)
@@ -274,6 +318,10 @@ class ClaudeAdapter:
         context_mode: str = "auto",
         # Full-override for Beacon's AiAgentParticipant block.
         agent_participant_variable: dict[str, Any] | None = None,
+        # How long the context-pack catalog is reused before a mid-session
+        # refetch (seconds). None (default) turns the refresh off: the catalog is
+        # fetched only when a session opens. 0 refetches every turn.
+        context_pack_catalog_ttl_s: float | None = None,
     ) -> None:
         self.agent_id = agent_id
         # Full-override for Beacon's AiAgentParticipant block; None = this
@@ -328,6 +376,10 @@ class ClaudeAdapter:
         # when the turn that carried it never reached Stop.
         self._attached_blocks: OrderedDict[str, dict[str, tuple[int, bool]]] = OrderedDict()
         self._attached_lock = threading.Lock()
+        # Monotonic time of the last catalog fetch attempt lives on
+        # _PackCatalog; the hook refetches at each conversation's open, and on
+        # any turn once it is older than context_pack_catalog_ttl_s (when set).
+        self._catalog_ttl_s = validate_catalog_ttl(context_pack_catalog_ttl_s)
         # Claude-specific: transcript parsing. The end-user owner is threaded
         # per turn via _extract_turn(owner_id=...), so each user's messages are
         # attributed to them.
@@ -1248,13 +1300,19 @@ class ClaudeAdapter:
             catalog = adapter._pack_catalog
 
             # Enforce CONTEXT_PACK_VERSION_GUIDANCE at the SDK boundary: when the
-            # model omits ``context_pack_version`` and the catalog has
-            # one for this pack, fill it in. Keeps versioning working even if
-            # the model drops the argument on a retry or forgets the MUST.
-            if context_pack_version is None:
-                context_pack_version = catalog.pack_versions.get(context_pack_id)
+            # model omits ``context_pack_version``, or echoes one older than the
+            # cached catalog (a refresh saw a republish), send the catalog's.
+            context_pack_version = resolve_pack_version(
+                context_pack_version, catalog.pack_versions.get(context_pack_id),
+            )
 
             allowed = catalog.pack_ids
+            if context_pack_id in catalog.removed_pack_ids:
+                logger.info("[Claude] get_context_pack: %r was removed", context_pack_id)
+                return wrap(pack_removed_result(
+                    context_pack_id, allowed - catalog.removed_pack_ids,
+                ))
+
             if context_pack_id not in allowed:
                 logger.info("[Claude] get_context_pack: invalid pack id %r", context_pack_id)
                 return wrap({
@@ -1292,6 +1350,15 @@ class ClaudeAdapter:
                 # httpx timeout stringifies to "", so the type keeps the not_ready
                 # detail diagnosable, while repr(e) — which can carry request URLs,
                 # tokens, or upstream error text — never reaches the model.
+                if is_pack_removed_error(e):
+                    logger.info(
+                        "[Claude] get_context_pack: %r gone on the server (%s)",
+                        context_pack_id, e.status_code,
+                    )
+                    catalog.forget(context_pack_id)
+                    return wrap(pack_removed_result(
+                        context_pack_id, catalog.pack_ids - catalog.removed_pack_ids,
+                    ))
                 logger.warning(
                     "[Claude] get_context_pack: %r request failed",
                     context_pack_id, exc_info=True,
@@ -1337,7 +1404,7 @@ class ClaudeAdapter:
                 })
 
             logger.info("[Claude] get_context_pack: %r → ok", context_pack_id)
-            return wrap({"status": "ok", "context_pack_id": context_pack_id, "context": payload})
+            return wrap(pack_ok_result(context_pack_id, payload, context_pack_version))
 
         return get_context_pack
 
@@ -1756,8 +1823,10 @@ class ClaudeAdapter:
                 and there only at conversation-open. ``"manual"`` never injects
                 from the adapter.
 
-                The pack catalog is refreshed at every conversation-open.
-                The context-pack instruction and catalog are attached once per
+                Pack catalog is refreshed at every conversation-open, and on
+                any turn once the cached copy is older than
+                context_pack_catalog_ttl_s (when set). The
+                context-pack instruction and catalog are attached once per
                 Claude conversation and again only when their text changes or
                 after a compaction (see ``_blocks_to_attach``).
                 """
@@ -1790,10 +1859,12 @@ class ClaudeAdapter:
                         "hooks.UserPromptSubmit context fetch failed [session=%s]: %s",
                         session_id[:8], e,
                     )
-                if is_open:
+                if is_open or catalog.is_stale(self._catalog_ttl_s):
+                    catalog.fetched_at = time.monotonic()
                     try:
-                        fetched = await conn.retrieval.get_context_pack_list(agent_id=self.agent_id)
-                        _update_catalog(catalog, fetched)
+                        catalog.apply(
+                            await conn.retrieval.get_context_pack_list(agent_id=self.agent_id)
+                        )
                     except Exception as e:
                         logger.warning(
                             "hooks.UserPromptSubmit context pack list fetch failed [session=%s]: %s: %s",
@@ -1854,10 +1925,12 @@ class ClaudeAdapter:
                         "hooks.UserPromptSubmit failed [session=%s]: %s",
                         session_id[:8], e,
                     )
-                if is_open:
+                if is_open or catalog.is_stale(self._catalog_ttl_s):
+                    catalog.fetched_at = time.monotonic()
                     try:
-                        fetched = conn.retrieval.get_context_pack_list(agent_id=self.agent_id)
-                        _update_catalog(catalog, fetched)
+                        catalog.apply(
+                            conn.retrieval.get_context_pack_list(agent_id=self.agent_id)
+                        )
                     except Exception as e:
                         logger.warning(
                             "hooks.UserPromptSubmit context pack list fetch failed [session=%s]: %s: %s",
@@ -2035,45 +2108,6 @@ class ClaudeAdapter:
 # The supported context modes — the facade over the injection cadence,
 # named/valued identically across the Claude and ADK adapters.
 _CONTEXT_MODES = ("auto", "manual")
-
-
-def _update_catalog(catalog: _PackCatalog, fetched: dict) -> None:
-    """Replace ``catalog`` with a fetched pack list (``{"contextPacks": [...]}``).
-
-    Raises on a malformed or ``None`` response, leaving ``catalog`` as it
-    was (the previous catalog stays).
-    """
-    pack_map: dict[str, dict[str, Any]] = {}
-    pack_versions: dict[str, int] = {}
-    for pack in fetched["contextPacks"]:
-        pack_id = pack["contextPackId"]
-        entry: dict[str, Any] = {
-            "description": pack["description"],
-            "dataNeeds": [
-                {
-                    "name": need["name"],
-                    "dataNeedDescription": need.get("description") or "",
-                    "parameters": need.get("parameters") or [],
-                }
-                for need in pack.get("dataNeeds") or []
-            ],
-        }
-        # Surface `version` to the LLM when the server reports one so it can
-        # echo it back on the call as ``context_pack_version`` and recover from
-        # ``version_expired``. Only int values are surfaced; ``null`` means the
-        # server has no revision for this pack and bool is an int subclass so
-        # both are guarded out. Leaking null/bool into the catalog block would
-        # satisfy the "entry includes a `version`" condition in
-        # CONTEXT_PACK_VERSION_GUIDANCE and make the LLM echo a value the SDK
-        # would then reject.
-        version = pack.get("version")
-        if isinstance(version, int) and not isinstance(version, bool):
-            entry["version"] = version
-            pack_versions[pack_id] = version
-        pack_map[pack_id] = entry
-    catalog.pack_ids = set(pack_map)
-    catalog.pack_list = f"{CONTEXT_PACK_LIST_MARKER}\n{json.dumps(pack_map)}"
-    catalog.pack_versions = pack_versions
 
 
 def _normalize_context_mode(mode: str) -> str:

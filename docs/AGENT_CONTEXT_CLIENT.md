@@ -288,9 +288,11 @@ it to the model as the tool result.
 
 | `status` | Other keys | What the model should do |
 |---|---|---|
-| `"ok"` | `context` (the data), `conversation_id`; packs also include `context_pack_id`, `params` | Use the data. |
+| `"ok"` | `context` (the data), `conversation_id`; packs also include `context_pack_id`, `params`, and `context_pack_version` when the read was pinned to a catalog version | Use the data. If the catalog later shows a higher `version` for that pack, call it again before answering from this result. |
 | `"not_ready"` | `message`, `detail` | Retrieval failed. Continue with the context already in hand; don't retry repeatedly. |
 | `"invalid_pack"` | `valid_pack_ids`, `message` | Pick an id from `valid_pack_ids`. |
+| `"pack_removed"` | `valid_pack_ids`, `message` | The pack was withdrawn (a catalog refresh no longer lists it — only when `context_pack_catalog_ttl_s` is set — or Beacon returned 404/410). Stop calling it and don't answer from its earlier results. |
+| `"version_expired"` | `requested_version`, `latest_version`, `latest` (the current pack description), `message` | The pack was republished since the catalog was read. Review `latest`, then retry with `context_pack_version=latest_version` if it still fits. The client already pins the next read to `latest_version`. |
 
 **Raises**
 
@@ -402,6 +404,15 @@ different end user or agent.
   every call and run them one at a time. Frameworks can run the tools from
   one model reply in parallel (LangGraph's `ToolNode` does), so the examples
   below serialize `call_tool` with a lock.
+- **Catalog refresh.** By default the context-pack catalog is read once,
+  at `start_conversation`. Pass
+  `AgentContextClient(context_pack_catalog_ttl_s=...)` (seconds; `0`
+  refetches on every pack call) to have `ace_get_context_pack` refetch it
+  once the cached copy is that old, so packs added, removed, or republished
+  mid-conversation are picked up. A republished pack's catalog entry carries
+  a higher `version` and a `notice` until the next refresh. Pack reads are
+  pinned to the newest version the client knows, so a model that omits
+  `context_pack_version` still reads the current revision.
 - **Conversation = session.** `conversation_id` is used as both the
   conversation id and the session id. Reusing a `conversation_id` resumes it.
 - **Only messages are ingested.** Customer and agent messages are ingested;

@@ -9,8 +9,8 @@ from __future__ import annotations
 import asyncio
 import importlib
 import importlib.util
-import json
 import logging
+import time
 import warnings
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
@@ -39,8 +39,16 @@ from agentic_context.auth import UserContextAuth
 from agentic_context.retrieval import (
     CONTEXT_PACK_VERSION_GUIDANCE,
     SessionPrompt,
+    catalog_is_stale,
     context_pack_params,
+    is_pack_removed_error,
+    pack_ok_result,
+    pack_removed_result,
+    parse_context_pack_catalog,
     patch_pack_version_in_catalog,
+    remove_pack_from_catalog,
+    resolve_pack_version,
+    validate_catalog_ttl,
     version_mismatch_entry,
 )
 
@@ -59,12 +67,23 @@ class _PackCatalog:
     ``pack_ids`` is the authorized contextPackIds, ``block`` the rendered
     catalog appended to the instructions, ``versions`` pack-id → integer
     version from the last refresh (the pack tool pins it when the model omits
-    ``context_pack_version``).
+    ``context_pack_version``), ``removed`` packs withdrawn mid-session.
     """
 
     pack_ids: set[str] = field(default_factory=set)
     block: str = f"{CONTEXT_PACK_LIST_MARKER}\n{{}}"
     versions: dict[str, int] = field(default_factory=dict)
+    # Packs that were in the catalog and are now gone (dropped from a
+    # refreshed catalog, or reported 404/410 by the pack read). The tool
+    # answers these with status=pack_removed instead of invalid_pack.
+    removed: set[str] = field(default_factory=set)
+
+    def forget(self, pack_id: str) -> None:
+        """Drop a pack the server reported gone from the catalog."""
+        self.pack_ids.discard(pack_id)
+        self.versions.pop(pack_id, None)
+        self.block = remove_pack_from_catalog(self.block, pack_id)
+        self.removed.add(pack_id)
 
 
 def session_messages(session: Any) -> list[Any]:
@@ -164,6 +183,10 @@ class FoundryAdapter:
         dataspace: str = "default",
         owner_type: str | None = None,
         agent_participant_variable: dict[str, Any] | None = None,
+        # How long the context-pack catalog is reused before a mid-session
+        # refetch (seconds). None (default) turns the refresh off: the catalog is
+        # fetched only when a session opens. 0 refetches every turn.
+        context_pack_catalog_ttl_s: float | None = None,
     ) -> None:
         self.agent_id = agent_id
         # Full-override for Beacon's AiAgentParticipant block; None = this
@@ -196,6 +219,11 @@ class FoundryAdapter:
         # Server-side context_pack_instruction prompt, fetched on
         # a session's first run and pinned for that session.
         self._context_pack_prompt = SessionPrompt(CONTEXT_PACK_INSTRUCTION)
+        # Monotonic time of the last catalog fetch attempt. The catalog is
+        # refetched at each session's open, and on any run once this is older
+        # than context_pack_catalog_ttl_s (when set).
+        self._catalog_fetched_at: float | None = None
+        self._catalog_ttl_s = validate_catalog_ttl(context_pack_catalog_ttl_s)
         # Per-session turn capture (transformer + middleware). Kept off
         # AgentSession.state so to_dict()/durable stores stay JSON-native.
         self._captures: dict[str, dict[str, Any]] = {}
@@ -604,8 +632,8 @@ class FoundryAdapter:
 
         Runs on ``auth``'s connection. Best-effort — returns ``None`` when the
         runtime-context-packs read fails or there is no ``auth=``.
-        Does not write the owner's cached catalog; session-start injection
-        is the only writer of it.
+        Does not write the cached catalog; the per-turn catalog refresh is
+        the only writer of it.
         """
         conn = await self._connection_for_call(auth)
         if conn is None:
@@ -620,46 +648,40 @@ class FoundryAdapter:
             return None
 
     def _update_context_pack_list(self, new_context_pack_list: dict[str, Any]) -> None:
-        new_context_pack_id_map: dict[str, Any] = {}
-        new_pack_versions: dict[str, int] = {}
-        for pack in new_context_pack_list["contextPacks"]:
-            pack_id = pack["contextPackId"]
-            entry = {
-                "description": pack["description"],
-                "dataNeeds": [
-                    {
-                        "name": need["name"],
-                        "dataNeedDescription": need.get("description") or "",
-                        "parameters": need.get("parameters") or [],
-                    }
-                    for need in pack.get("dataNeeds") or []
-                ],
-            }
-            # Surface `version` to the LLM only when it is a usable int. Null
-            # or non-int values from Beacon are dropped from both the rendered
-            # block and the SDK-side default, so a malformed catalog entry
-            # never fabricates a pin.
-            version = pack.get("version")
-            if isinstance(version, int) and not isinstance(version, bool):
-                entry["version"] = version
-                new_pack_versions[pack_id] = version
-            new_context_pack_id_map[pack_id] = entry
-        self._pack_catalog = _PackCatalog(
-            pack_ids=set(new_context_pack_id_map),
-            block=f"{CONTEXT_PACK_LIST_MARKER}\n{json.dumps(new_context_pack_id_map)}",
-            versions=new_pack_versions,
+        """Replace the cached catalog with a freshly fetched one.
+
+        A pack that was listed before and is missing now is remembered as
+        removed; one that reappears is cleared from the removed set.
+        """
+        previous = self._pack_catalog
+        pack_ids, catalog_block, pack_versions = parse_context_pack_catalog(
+            new_context_pack_list, previous.versions,
         )
+        self._pack_catalog = _PackCatalog(
+            pack_ids=pack_ids,
+            block=catalog_block,
+            versions=pack_versions,
+            removed=(previous.removed | (previous.pack_ids - pack_ids)) - pack_ids,
+        )
+
+    def _catalog_is_stale(self) -> bool:
+        return catalog_is_stale(self._catalog_fetched_at, self._catalog_ttl_s)
 
     async def _maybe_inject_context_pack_list(
         self, conn: Connection, *, is_open: bool = False,
     ) -> _PackCatalog:
         """Fetch and cache this agent's authorized CONTEXT PACK list; return it.
 
-        Refetched on every session open (on that user's connection) and reused
-        on the turns after it. On API failure the cached catalog is kept.
+        Refetched on every session open (on that user's connection), and on
+        any turn once the cached copy is older than context_pack_catalog_ttl_s
+        (when set), so packs added, removed, or republished mid-session reach
+        the model and the pack tool. On API failure the cached catalog is
+        kept, and the TTL still restarts so an outage costs one failed read
+        per window.
         """
-        if not is_open:
+        if not (is_open or self._catalog_is_stale()):
             return self._pack_catalog
+        self._catalog_fetched_at = time.monotonic()
         try:
             fetched_context_pack_list = await conn.retrieval.get_context_pack_list(
                 agent_id=self.agent_id,
@@ -724,6 +746,9 @@ class FoundryAdapter:
             return not_ready(f"session failed: {type(route_error).__name__}")
         catalog = self._pack_catalog
         allowed = set(valid_pack_ids) if valid_pack_ids is not None else catalog.pack_ids
+        if context_pack_id in catalog.removed:
+            logger.info("[Foundry] get_context_pack: %r was removed", context_pack_id)
+            return pack_removed_result(context_pack_id, allowed - catalog.removed)
         if context_pack_id not in allowed:
             logger.info("[Foundry] get_context_pack: invalid pack id %r", context_pack_id)
             return {
@@ -738,12 +763,13 @@ class FoundryAdapter:
 
         resolved_params = context_pack_params(params, "", param_defaults or {})
         # Enforce CONTEXT_PACK_VERSION_GUIDANCE at the SDK boundary: when the
-        # model omits ``context_pack_version`` and the cached catalog has one
-        # for this pack, pin the request. The prompt still asks the model to
-        # echo the version back, but the pin lands on the wire even when it
-        # does not.
-        if context_pack_version is None:
-            context_pack_version = catalog.versions.get(context_pack_id)
+        # model omits ``context_pack_version``, or echoes one older than the
+        # cached catalog (a refresh saw a republish), pin the catalog's. The
+        # prompt still asks the model to echo the version back, but the pin
+        # lands on the wire even when it does not.
+        context_pack_version = resolve_pack_version(
+            context_pack_version, catalog.versions.get(context_pack_id),
+        )
         try:
             payload = await conn.retrieval.get_context_pack(
                 session_id,
@@ -756,6 +782,15 @@ class FoundryAdapter:
                 timeout=timeout,
             )
         except Exception as exc:
+            if is_pack_removed_error(exc):
+                logger.info(
+                    "[Foundry] get_context_pack: %r gone on the server (%s)",
+                    context_pack_id, exc.status_code,
+                )
+                catalog.forget(context_pack_id)
+                return pack_removed_result(
+                    context_pack_id, allowed - catalog.removed,
+                )
             logger.warning(
                 "[Foundry] get_context_pack: %r request failed",
                 context_pack_id, exc_info=True,
@@ -801,7 +836,7 @@ class FoundryAdapter:
             }
 
         logger.info("[Foundry] get_context_pack: %r → ok", context_pack_id)
-        return {"status": "ok", "context_pack_id": context_pack_id, "context": payload}
+        return pack_ok_result(context_pack_id, payload, context_pack_version)
 
     def make_get_context_pack_tool(
         self,

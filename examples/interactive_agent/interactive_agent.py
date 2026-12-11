@@ -806,6 +806,10 @@ async def run_interactive(
         on_tool_start=_on_tool_start,
         on_tool_end=_on_tool_end,
         on_error=_on_adapter_error,
+        # Refetch the context-pack catalog once it is 60 s old (the SDK default
+        # is no mid-session refresh), so a pack republished mid-demo reaches
+        # the model quickly.
+        context_pack_catalog_ttl_s=60,
     )
     async with adapter:
         turn = 0

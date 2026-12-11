@@ -100,7 +100,8 @@ class _Harness:
 
     def __init__(self, clients) -> None:
         self.retrieval = clients["retrieval"]
-        self.real = _make_adapter(context_mode="manual")
+        # A TTL is set so load_catalog can force a refresh past conversation-open.
+        self.real = _make_adapter(context_mode="manual", context_pack_catalog_ttl_s=900.0)
         self.adapter = self.real
         self.catalog = self.real._pack_catalog
         hooks = self.real.hooks(self.conversation_id, self.owner_id, auth=AUTH)
@@ -124,6 +125,7 @@ class _Harness:
 
     async def load_catalog(self, packs) -> None:
         self.retrieval.get_context_pack_list = AsyncMock(return_value={"contextPacks": packs})
+        self.catalog.fetched_at = None  # force a refetch past conversation-open
         await self._on_prompt({}, None, None)
 
 

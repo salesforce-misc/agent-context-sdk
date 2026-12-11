@@ -45,6 +45,8 @@ from ._auth import ctx_auth, signed_in  # noqa: F401
 # One end user (owner = xid) for the tests that don't care which.
 AUTH = ctx_auth("user-001")
 
+_TTL = 900.0  # an explicit refresh interval; the SDK default is None (no refresh)
+
 FIXTURES = Path(__file__).parent / "fixtures"
 
 FAKE_TOKEN = "test-key"
@@ -341,6 +343,46 @@ class TestContextPackListInjection:
         result2 = await _run(_prompt(callback))
         assert _fetches(pack_list) == 1
         assert result2 == {}  # already in this conversation's history
+
+    @pytest.mark.asyncio
+    async def test_catalog_refetched_mid_conversation_once_ttl_expires(self, clients):
+        _stub(clients, "get_context_pack_list", return_value={
+            "contextPacks": [{"contextPackId": "PlanRules", "description": "test"}]
+        })
+        adapter = _adapter(clients, context_mode="manual", context_pack_catalog_ttl_s=_TTL)
+        hooks = adapter.hooks("conv-pack-ttl", "user-001", inject_context_pack_instruction=False, auth=AUTH)
+        callback = hooks["UserPromptSubmit"][0].hooks[0]
+        pack_list = clients["retrieval"].get_context_pack_list
+
+        await _run(_prompt(callback))
+        _end_turn(adapter)
+        await _run(_prompt(callback))
+        assert _fetches(pack_list) == 1
+
+        adapter._pack_catalog.fetched_at -= _TTL
+        _end_turn(adapter)
+        await _run(_prompt(callback))
+        assert _fetches(pack_list) == 2
+
+    @pytest.mark.asyncio
+    async def test_catalog_ttl_opt_out_fetches_only_at_conversation_open(self, clients):
+        _stub(clients, "get_context_pack_list", return_value={
+            "contextPacks": [{"contextPackId": "PlanRules", "description": "test"}]
+        })
+        adapter = _adapter(clients, context_mode="manual")
+        hooks = adapter.hooks("conv-pack-off", "user-001", inject_context_pack_instruction=False, auth=AUTH)
+        callback = hooks["UserPromptSubmit"][0].hooks[0]
+        pack_list = clients["retrieval"].get_context_pack_list
+
+        await _run(_prompt(callback))
+        adapter._pack_catalog.fetched_at -= 10 * _TTL
+        _end_turn(adapter)
+        await _run(_prompt(callback))
+        assert _fetches(pack_list) == 1
+
+    def test_catalog_ttl_rejects_negative(self, clients):
+        with pytest.raises(ValueError, match="context_pack_catalog_ttl_s"):
+            _adapter(clients, context_pack_catalog_ttl_s=-1)
 
     @pytest.mark.asyncio
     async def test_catalog_refetched_on_new_session(self, clients):

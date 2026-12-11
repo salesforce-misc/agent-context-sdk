@@ -57,6 +57,7 @@ import os
 import signal
 import warnings
 from collections import OrderedDict
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from time import monotonic, time
 from typing import Any, Callable, Literal
@@ -73,8 +74,16 @@ from agentic_context import (
 from agentic_context.retrieval import (
     CONTEXT_PACK_VERSION_GUIDANCE,
     SessionPrompt,
+    catalog_is_stale,
     context_pack_params,
+    is_pack_removed_error,
+    pack_ok_result,
+    pack_removed_result,
+    parse_context_pack_catalog,
     patch_pack_version_in_catalog,
+    remove_pack_from_catalog,
+    resolve_pack_version,
+    validate_catalog_ttl,
     version_mismatch_entry,
 )
 from agentic_context._connections import (
@@ -186,21 +195,50 @@ class _PackCatalog:
 
     ``ids`` are the authorized ``contextPackId``s, ``block`` is the formatted
     catalog appended to the system instruction (the empty marker block until
-    a fetch succeeds), and ``versions`` maps pack id -> catalog version (ints
-    only) so the pack tool can fill in an omitted ``context_pack_version``.
+    a fetch succeeds), ``versions`` maps pack id -> catalog version (ints
+    only) so the pack tool can fill in an omitted ``context_pack_version``,
+    and ``removed`` holds packs withdrawn mid-session. ``server_seen`` is
+    True once any fetch returned a non-empty catalog; from then on the server
+    catalog is authoritative and the pinned ``valid_pack_ids`` no longer apply.
     """
 
-    __slots__ = ("block", "ids", "versions")
+    __slots__ = ("block", "ids", "removed", "server_seen", "versions")
 
     def __init__(
         self,
         ids: set[str] | None = None,
         block: str | None = None,
         versions: dict[str, int] | None = None,
+        *,
+        removed: set[str] | None = None,
+        server_seen: bool = False,
     ) -> None:
         self.ids: set[str] = ids or set()
         self.block: str = block or f"{_CONTEXT_PACK_LIST_MARKER}\n{{}}"
         self.versions: dict[str, int] = versions or {}
+        # Packs that were in the catalog and then disappeared from it (or
+        # whose pack call returned 404/410). The pack tool answers
+        # pack_removed for these, so the model drops results it already
+        # holds, rather than invalid_pack, which reads as a made-up id.
+        self.removed: set[str] = removed or set()
+        self.server_seen: bool = server_seen or bool(self.ids)
+
+    def allowed(self, valid_pack_ids: Iterable[str]) -> set[str]:
+        """Pack ids the pack tool accepts.
+
+        The pinned ``valid_pack_ids`` apply only until a fetch has returned a
+        non-empty catalog; after that an empty catalog allows nothing.
+        """
+        if self.server_seen:
+            return set(self.ids)
+        return set(self.ids) or set(valid_pack_ids)
+
+    def forget(self, pack_id: str) -> None:
+        """Drop a pack the server reported gone from the catalog."""
+        self.ids.discard(pack_id)
+        self.versions.pop(pack_id, None)
+        self.block = remove_pack_from_catalog(self.block, pack_id)
+        self.removed.add(pack_id)
 
 
 # Adapter name used in the shared connection registry's error messages.
@@ -259,6 +297,10 @@ class GoogleAdkAdapter:
         # Full-override for Beacon's AiAgentParticipant block.
         # None = AiAgentType="GoogleADK" + agent_id.
         agent_participant_variable: dict[str, Any] | None = None,
+        # How long the context-pack catalog is reused before a mid-session
+        # refetch (seconds). None (default) turns the refresh off: the catalog is
+        # fetched only when a session opens. 0 refetches every turn.
+        context_pack_catalog_ttl_s: float | None = None,
     ) -> None:
         self.agent_id = agent_id
         # Full-override for Beacon's AiAgentParticipant block; None = this
@@ -283,11 +325,15 @@ class GoogleAdkAdapter:
             )
         # The agent's fetched context-pack catalog (see _PackCatalog), shared
         # by every user of this adapter: the catalog is per agent. Refetched
-        # at each conversation-open on that session's connection; a failed
-        # fetch keeps the previous catalog. Versions are patched on
+        # at each conversation-open on that session's connection, and on any
+        # model call once older than context_pack_catalog_ttl_s (when set); a
+        # failed fetch keeps the previous catalog. Versions are patched on
         # status=version_expired so later calls pin to the new revision
         # without a refetch. Until a fetch succeeds it is the empty marker block.
         self._pack_catalog = _PackCatalog()
+        # Monotonic time of the last catalog fetch attempt; drives the TTL.
+        self._catalog_fetched_at: float | None = None
+        self._catalog_ttl_s = validate_catalog_ttl(context_pack_catalog_ttl_s)
         # W2b — per-conversation config surface. `on_conversation_start` (set via
         # `hooks()`) is the customer-supplied callback invoked once at each
         # conversation-open; whatever mapping it returns is stashed per session
@@ -807,14 +853,18 @@ class GoogleAdkAdapter:
                     ),
                 }
 
-            # Enforce CONTEXT_PACK_VERSION_GUIDANCE at the SDK boundary: when the
-            # model omits ``context_pack_version`` and the cached catalog has
-            # one for this pack, fill it in.
+            # Enforce CONTEXT_PACK_VERSION_GUIDANCE at the SDK boundary: send
+            # the newest version the SDK knows for this pack when the model
+            # omits ``context_pack_version`` or echoes an older one.
             catalog = adapter._pack_catalog
-            if context_pack_version is None:
-                context_pack_version = catalog.versions.get(context_pack_id)
+            context_pack_version = resolve_pack_version(
+                context_pack_version, catalog.versions.get(context_pack_id),
+            )
 
-            allowed = catalog.ids or set(valid_pack_ids)
+            allowed = catalog.allowed(valid_pack_ids)
+            if context_pack_id in catalog.removed:
+                logger.info("[ADK] get_context_pack: %r → pack_removed", context_pack_id)
+                return pack_removed_result(context_pack_id, allowed - catalog.removed)
             if context_pack_id not in allowed:
                 logger.info("[ADK] get_context_pack: invalid pack id %r", context_pack_id)
                 return {
@@ -882,6 +932,17 @@ class GoogleAdkAdapter:
                 # httpx timeout stringifies to "", so the type keeps the not_ready
                 # detail diagnosable, while repr(e) — which can carry request URLs,
                 # tokens, or upstream error text — never reaches the model.
+                if is_pack_removed_error(e):
+                    logger.info(
+                        "[ADK] get_context_pack: %r → pack_removed (HTTP %s)",
+                        context_pack_id, e.status_code,
+                    )
+                    owned = adapter._pack_catalog
+                    owned.forget(context_pack_id)
+                    return pack_removed_result(
+                        context_pack_id,
+                        owned.allowed(valid_pack_ids) - owned.removed,
+                    )
                 logger.warning(
                     "[ADK] get_context_pack: %r request failed",
                     context_pack_id, exc_info=True,
@@ -927,7 +988,7 @@ class GoogleAdkAdapter:
                 }
 
             logger.info("[ADK] get_context_pack: %r → ok", context_pack_id)
-            return {"status": "ok", "context_pack_id": context_pack_id, "context": payload}
+            return pack_ok_result(context_pack_id, payload, context_pack_version)
 
         # Splice the shared versioning guidance into the docstring that ADK
         # surfaces to the LLM as the tool description. Done post-def because a
@@ -1831,6 +1892,40 @@ class GoogleAdkAdapter:
                 type(llm_request).__name__, e,
             )
 
+    def _catalog_is_stale(self) -> bool:
+        return catalog_is_stale(self._catalog_fetched_at, self._catalog_ttl_s)
+
+    async def _refresh_context_pack_list(self, retrieval: Any) -> None:
+        """Refetch the catalog on ``retrieval`` and replace the agent's catalog.
+
+        A failed fetch keeps the previous catalog. The attempt still restarts
+        the TTL, so a Beacon outage costs one failed read per TTL window
+        rather than one per model call. A None fetch replaces the catalog
+        with an empty one.
+        """
+        self._catalog_fetched_at = monotonic()
+        previous = self._pack_catalog
+        try:
+            new_context_pack_list = await retrieval.get_context_pack_list(agent_id=self.agent_id)
+            pack_ids, catalog_block, pack_versions = parse_context_pack_catalog(
+                new_context_pack_list if new_context_pack_list is not None
+                else {"contextPacks": []},
+                previous.versions,
+            )
+        except Exception as e:
+            logger.warning(
+                "[ADK] _inject_context_pack_list failed: %s: %s",
+                type(e).__name__, e,
+            )
+            return
+        # One catalog per agent. A pack listed before and missing now is
+        # remembered as removed; one that reappears is cleared from that set.
+        self._pack_catalog = _PackCatalog(
+            pack_ids, catalog_block, pack_versions,
+            removed=(previous.removed | (previous.ids - pack_ids)) - pack_ids,
+            server_seen=previous.server_seen,
+        )
+
     async def _inject_context_pack_list(
         self,
         llm_request: Any,
@@ -1846,61 +1941,21 @@ class GoogleAdkAdapter:
            Caches the fetched CONTEXT PACK list as the agent's catalog
            (``_pack_catalog``, shared by every user), reused on later turns to
            assemble system instructions. Refetched, on the session's
-           connection, at each session-start.
+           connection, at every conversation open, and on any model call once
+           the cached copy is older than context_pack_catalog_ttl_s (when set),
+           so packs added, removed, or republished mid-session reach the model
+           and the pack tool.
 
-           This is a deterministic (not LLM-decided) call for the SDK once
+           This is a deterministic (not LLM-decided) call for the SDK
            to inject the list of authorized context packs a given agent can utilize.
         """
         # The session's bound auth's connection (None: unbound or released).
         conn = self._conn_for_session(session_id)
         retrieval = conn.retrieval if conn is not None else None
-        if is_conversation_open and retrieval is not None:
-                try:
-                    new_context_pack_list = await retrieval.get_context_pack_list(agent_id=self.agent_id)
-                    new_context_pack_id_map = {}
-                    new_pack_versions: dict[str, int] = {}
-                    if new_context_pack_list is not None:
-                        for pack in new_context_pack_list["contextPacks"]:
-                            pack_id = pack["contextPackId"]
-                            entry = {
-                                "description": pack["description"],
-                                "dataNeeds": [
-                                    {
-                                        "name": need["name"],
-                                        "dataNeedDescription": need.get("description") or "",
-                                        "parameters": need.get("parameters") or [],
-                                    }
-                                    for need in pack.get("dataNeeds") or []
-                                ],
-                            }
-                            # Surface `version` to the LLM when the server
-                            # reports one so it can echo it back on the call as
-                            # ``context_pack_version`` and recover from
-                            # ``version_expired``. Only int values are surfaced;
-                            # ``null`` means the server has no revision for
-                            # this pack and bool is an int subclass so both are
-                            # guarded out. Leaking null/bool into the catalog
-                            # block would satisfy the "entry includes a
-                            # `version`" condition in
-                            # CONTEXT_PACK_VERSION_GUIDANCE and make the LLM
-                            # echo a value the SDK would then reject.
-                            version = pack.get("version")
-                            if isinstance(version, int) and not isinstance(version, bool):
-                                entry["version"] = version
-                                new_pack_versions[pack_id] = version
-                            new_context_pack_id_map[pack_id] = entry
-                    # One catalog per agent. A None fetch replaces it with an
-                    # empty one; a failed fetch (below) keeps the previous one.
-                    self._pack_catalog = _PackCatalog(
-                        set(new_context_pack_id_map),
-                        f"{CONTEXT_PACK_LIST_MARKER}\n{json.dumps(new_context_pack_id_map)}",
-                        new_pack_versions,
-                    )
-                except Exception as e:
-                    logger.warning(
-                        "[ADK] _inject_context_pack_list failed: %s: %s",
-                        type(e).__name__, e,
-                    )
+        if retrieval is not None and (
+            is_conversation_open or self._catalog_is_stale()
+        ):
+            await self._refresh_context_pack_list(retrieval)
         # The instruction explains the catalog; with no packs it is only cost.
         catalog = self._pack_catalog
         instruction = None

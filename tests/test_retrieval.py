@@ -1480,3 +1480,182 @@ def test_version_mismatch_entry(payload, expected):
     from agentic_context.retrieval import version_mismatch_entry
 
     assert version_mismatch_entry(payload) == expected
+
+
+# ─── Catalog refresh helpers (TTL refresh, pack_removed, version resolve) ──
+
+
+def test_parse_context_pack_catalog_keeps_int_versions_only():
+    import json
+
+    from agentic_context.retrieval import CONTEXT_PACK_LIST_MARKER, parse_context_pack_catalog
+
+    pack_ids, block, versions = parse_context_pack_catalog({"contextPacks": [
+        {"contextPackId": "A", "description": "a", "version": 3,
+         "dataNeeds": [{"name": "n", "description": "d"}]},
+        {"contextPackId": "B", "description": "b", "version": None},
+        {"contextPackId": "C", "description": "c", "version": True},
+    ]})
+
+    assert pack_ids == {"A", "B", "C"}
+    assert versions == {"A": 3}
+    header, body = block.split("\n", 1)
+    assert header == CONTEXT_PACK_LIST_MARKER
+    entries = json.loads(body)
+    assert entries["A"] == {
+        "description": "a", "version": 3,
+        "dataNeeds": [{"name": "n", "dataNeedDescription": "d", "parameters": []}],
+    }
+    assert "version" not in entries["B"] and "version" not in entries["C"]
+
+
+def test_remove_pack_from_catalog():
+    import json
+
+    from agentic_context.retrieval import (
+        CONTEXT_PACK_LIST_MARKER,
+        parse_context_pack_catalog,
+        remove_pack_from_catalog,
+    )
+
+    _, block, _ = parse_context_pack_catalog({"contextPacks": [
+        {"contextPackId": "A", "description": ""},
+        {"contextPackId": "B", "description": ""},
+    ]})
+
+    out = remove_pack_from_catalog(block, "A")
+
+    assert set(json.loads(out.split("\n", 1)[1])) == {"B"}
+    assert remove_pack_from_catalog(out, "missing") == out
+    assert remove_pack_from_catalog("garbage", "A") == "garbage"
+    assert remove_pack_from_catalog(f"{CONTEXT_PACK_LIST_MARKER}\nnot json", "A") == (
+        f"{CONTEXT_PACK_LIST_MARKER}\nnot json"
+    )
+
+
+@pytest.mark.parametrize(("requested", "known", "expected"), [
+    (None, None, None),
+    (5, None, 5),
+    (None, 7, 7),
+    (5, 7, 7),
+    (9, 7, 9),
+    (7, 7, 7),
+])
+def test_resolve_pack_version(requested, known, expected):
+    from agentic_context.retrieval import resolve_pack_version
+
+    assert resolve_pack_version(requested, known) == expected
+
+
+@pytest.mark.parametrize(("exc", "expected"), [
+    (IngestionError(404, ""), True),
+    (IngestionError(410, ""), True),
+    (IngestionError(500, ""), False),
+    (IngestionError(403, ""), False),
+    (RuntimeError("404"), False),
+])
+def test_is_pack_removed_error(exc, expected):
+    from agentic_context.retrieval import is_pack_removed_error
+
+    assert is_pack_removed_error(exc) is expected
+
+
+def test_pack_removed_result_shape():
+    from agentic_context.retrieval import pack_removed_result
+
+    out = pack_removed_result("A", {"C", "B"}, conversation_id="ses-1")
+
+    assert out["status"] == "pack_removed"
+    assert out["conversation_id"] == "ses-1"
+    assert out["context_pack_id"] == "A"
+    assert out["valid_pack_ids"] == ["B", "C"]
+    assert "'A'" in out["message"]
+
+
+@pytest.mark.parametrize(("previous", "current", "flagged"), [
+    (None, 5, False), (5, None, False), (5, 5, False), (6, 5, False), (5, 6, True),
+])
+def test_pack_republished_notice(previous, current, flagged):
+    from agentic_context.retrieval import pack_republished_notice
+
+    notice = pack_republished_notice(previous, current)
+
+    assert (notice is not None) is flagged
+    if flagged:
+        assert f"{previous} -> {current}" in notice
+
+
+def test_parse_context_pack_catalog_flags_version_bumps():
+    import json
+
+    from agentic_context.retrieval import parse_context_pack_catalog
+
+    _, block, _ = parse_context_pack_catalog(
+        {"contextPacks": [
+            {"contextPackId": "A", "description": "", "version": 2},
+            {"contextPackId": "B", "description": "", "version": 4},
+        ]},
+        {"A": 1, "B": 4},
+    )
+
+    entries = json.loads(block.split("\n", 1)[1])
+    assert "1 -> 2" in entries["A"]["notice"]
+    assert "notice" not in entries["B"]
+
+
+def test_pack_ok_result_stamps_version_only_when_pinned():
+    from agentic_context.retrieval import pack_ok_result
+
+    assert pack_ok_result("A", {"x": 1}, 7) == {
+        "status": "ok", "context_pack_id": "A", "context_pack_version": 7, "context": {"x": 1},
+    }
+    assert "context_pack_version" not in pack_ok_result("A", {}, None)
+
+
+def test_instruction_tells_model_to_refetch_after_republish():
+    from agentic_context.retrieval import CONTEXT_PACK_INSTRUCTION, CONTEXT_PACK_VERSION_GUIDANCE
+
+    guidance = " ".join(CONTEXT_PACK_VERSION_GUIDANCE.split())
+    instruction = " ".join(CONTEXT_PACK_INSTRUCTION.split())
+    assert "a higher `version` for a pack than an earlier result" in guidance
+    assert "call the pack again before answering from it" in guidance
+    assert "higher `version` for it than your earlier result's" in instruction
+
+
+@pytest.mark.parametrize("value, expected", [(None, None), (0, 0.0), (900, 900.0), (2.5, 2.5)])
+def test_validate_catalog_ttl_accepts(value, expected):
+    from agentic_context.retrieval import validate_catalog_ttl
+
+    assert validate_catalog_ttl(value) == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        -1, -0.1, True, False, "900", [900],
+        # Non-finite: nan/inf pass a bare `< 0` check but never go stale.
+        float("nan"), float("inf"), float("-inf"),
+        # Too large for a float (float() would raise OverflowError).
+        10**400,
+    ],
+)
+def test_validate_catalog_ttl_rejects(value):
+    from agentic_context.retrieval import validate_catalog_ttl
+
+    with pytest.raises(ValueError, match="context_pack_catalog_ttl_s"):
+        validate_catalog_ttl(value)
+
+
+def test_catalog_is_stale():
+    import time
+
+    from agentic_context.retrieval import catalog_is_stale
+
+    now = time.monotonic()
+    assert catalog_is_stale(None, 900.0)
+    assert not catalog_is_stale(now, 900.0)
+    assert catalog_is_stale(now - 900.0, 900.0)
+    assert catalog_is_stale(now, 0.0)
+    # Opted out: never stale, not even before the first fetch.
+    assert not catalog_is_stale(None, None)
+    assert not catalog_is_stale(now - 10_000.0, None)

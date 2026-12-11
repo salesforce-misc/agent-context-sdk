@@ -484,7 +484,7 @@ def _make_default_tools_suppressed(adapter):
         return adapter.default_tools()
 
 
-def _adapter_with_mock_mgr(get_context_return=None) -> tuple[GoogleAdkAdapter, AsyncMock]:
+def _adapter_with_mock_mgr(get_context_return=None, **kwargs) -> tuple[GoogleAdkAdapter, AsyncMock]:
     """Adapter backed by an AsyncMock manager, for tool + injection tests.
 
     Pinned to context_mode="manual" so wrap_before_model injects nothing by
@@ -497,7 +497,7 @@ def _adapter_with_mock_mgr(get_context_return=None) -> tuple[GoogleAdkAdapter, A
     mgr.create_session = AsyncMock()
     mgr.get_context = AsyncMock(return_value=get_context_return)
     adapter = GoogleAdkAdapter(
-        agent_id="test-agent", context_mode="manual",
+        agent_id="test-agent", context_mode="manual", **kwargs,
     )
     use_mock_manager(adapter, mgr)
     return adapter, mgr
@@ -1801,6 +1801,8 @@ import httpx  # noqa: E402
 # import itself is the re-export check — it fails collection if HttpObserver goes.
 from agentic_context_adk import HttpObserver  # noqa: E402,F401
 
+_TTL = 900.0  # an explicit refresh interval; the SDK default is None (no refresh)
+
 
 async def _drive_hooks(adapter, request, response):
     """Run the adapter's request+response hooks against one httpx exchange.
@@ -2009,6 +2011,72 @@ async def test_context_pack_list_refetched_on_new_session():
     await cb(make_ctx("s-pack-b"), req_b)
     assert _mock_conn(adapter).retrieval.get_context_pack_list.await_count == 2
     assert "[Available context packs]" in req_b.config.system_instruction
+
+
+@pytest.mark.asyncio
+async def test_context_pack_list_refetched_mid_session_once_ttl_expires():
+    adapter, _ = _adapter_with_mock_mgr(context_pack_catalog_ttl_s=_TTL)
+    _mock_conn(adapter).retrieval = AsyncMock()
+    _mock_conn(adapter).retrieval.get_context_pack_list = AsyncMock(
+        return_value={"contextPacks": [{"contextPackId": "PlanRules", "description": "test"}]}
+    )
+    cb = adapter.wrap_before_model()
+
+    await cb(make_ctx("s-pack-ttl"), make_llm_request_with_config("BASE PROMPT"))
+    await cb(make_ctx("s-pack-ttl"), make_llm_request_with_config("BASE PROMPT"))
+    _mock_conn(adapter).retrieval.get_context_pack_list.assert_awaited_once()
+
+    adapter._catalog_fetched_at -= _TTL
+    await cb(make_ctx("s-pack-ttl"), make_llm_request_with_config("BASE PROMPT"))
+    assert _mock_conn(adapter).retrieval.get_context_pack_list.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_context_pack_list_ttl_opt_out_fetches_only_at_session_open():
+    adapter, _ = _adapter_with_mock_mgr()
+    _mock_conn(adapter).retrieval = AsyncMock()
+    _mock_conn(adapter).retrieval.get_context_pack_list = AsyncMock(
+        return_value={"contextPacks": [{"contextPackId": "PlanRules", "description": "test"}]}
+    )
+    cb = adapter.wrap_before_model()
+
+    await cb(make_ctx("s-pack-off"), make_llm_request_with_config("BASE PROMPT"))
+    adapter._catalog_fetched_at -= 10 * _TTL
+    await cb(make_ctx("s-pack-off"), make_llm_request_with_config("BASE PROMPT"))
+    _mock_conn(adapter).retrieval.get_context_pack_list.assert_awaited_once()
+
+    await cb(make_ctx("s-pack-off-2"), make_llm_request_with_config("BASE PROMPT"))
+    assert _mock_conn(adapter).retrieval.get_context_pack_list.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_empty_refresh_after_server_catalog_does_not_restore_pinned():
+    adapter, _ = _adapter_with_mock_mgr()
+    retrieval = AsyncMock()
+    retrieval.get_context_pack_list = AsyncMock(
+        return_value={"contextPacks": [{"contextPackId": "Served", "description": ""}]}
+    )
+    assert adapter._pack_catalog.allowed(["Pinned"]) == {"Pinned"}
+
+    await adapter._refresh_context_pack_list(retrieval)
+    assert adapter._pack_catalog.allowed(["Pinned"]) == {"Served"}
+
+    # Every pack unpublished: the server catalog stays authoritative.
+    retrieval.get_context_pack_list.return_value = {"contextPacks": []}
+    await adapter._refresh_context_pack_list(retrieval)
+    assert adapter._pack_catalog.allowed(["Pinned"]) == set()
+    assert adapter._pack_catalog.removed == {"Served"}
+
+    # A failed fetch keeps the authoritative (empty) catalog too.
+    retrieval.get_context_pack_list.side_effect = RuntimeError("boom")
+    await adapter._refresh_context_pack_list(retrieval)
+    assert adapter._pack_catalog.allowed(["Pinned"]) == set()
+
+
+@pytest.mark.parametrize("bad", [-1, True, "900"])
+def test_context_pack_catalog_ttl_rejects_invalid_values(bad):
+    with pytest.raises(ValueError, match="context_pack_catalog_ttl_s"):
+        _adapter_with_mock_mgr(context_pack_catalog_ttl_s=bad)
 
 
 @pytest.mark.asyncio

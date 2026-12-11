@@ -57,6 +57,7 @@ import importlib.util
 import json
 import logging
 import os
+import time
 import warnings
 from dataclasses import dataclass, field
 from typing import Any
@@ -84,8 +85,16 @@ from agentic_context._connections import (
 from agentic_context.retrieval import (
     CONTEXT_PACK_VERSION_GUIDANCE,
     SessionPrompt,
+    catalog_is_stale,
     context_pack_params,
+    is_pack_removed_error,
+    pack_ok_result,
+    pack_removed_result,
+    pack_republished_notice,
     patch_pack_version_in_catalog,
+    remove_pack_from_catalog,
+    resolve_pack_version,
+    validate_catalog_ttl,
     version_mismatch_entry,
 )
 
@@ -134,7 +143,9 @@ class _PackCatalog:
     Both are written together, only by :meth:`OpenAIAdapter._publish_catalog`,
     so the LLM never sees an id the tool would reject and vice versa.
     ``versions`` maps pack id -> catalog version (ints only) so the pack tool
-    can fill in an omitted ``context_pack_version``. ``prompt`` pins the
+    can fill in an omitted ``context_pack_version``. ``removed`` holds packs
+    withdrawn mid-session, ``server_seen`` whether the server has ever
+    listed packs, ``fetched_at`` the last fetch time. ``prompt`` pins the
     server-published context-pack instruction per session. The fetch runs on
     the calling user's connection; the result serves every user.
     """
@@ -142,6 +153,17 @@ class _PackCatalog:
     allowed_ids: set[str] = field(default_factory=set)
     block: str = ""
     versions: dict[str, int] = field(default_factory=dict)
+    # Packs that were in the server catalog and are now gone (dropped from a
+    # refreshed catalog, or reported 404/410 by the pack read). The tool
+    # answers these with status=pack_removed instead of invalid_pack.
+    removed: set[str] = field(default_factory=set)
+    # True once a non-empty server catalog has been published. After that
+    # the server is authoritative: an empty refresh means "no packs", not
+    # "fall back to the pinned ids" (which would re-advertise packs the
+    # server dropped).
+    server_seen: bool = False
+    # Monotonic time of the last catalog fetch attempt (None = never).
+    fetched_at: float | None = None
     prompt: SessionPrompt = field(
         default_factory=lambda: SessionPrompt(CONTEXT_PACK_INSTRUCTION),
     )
@@ -185,6 +207,9 @@ class OpenAIAdapter:
         agent_participant_variable: Full-override for Beacon's
             ``AiAgentParticipant`` label. Defaults to
             ``AiAgentType="OpenAI"`` + the adapter's ``agent_id``.
+        context_pack_catalog_ttl_s: Seconds the context-pack catalog is
+            reused before a mid-session refetch. ``None`` (default) fetches
+            it only when a session opens; ``0`` refetches every turn.
     """
 
     capabilities = Capabilities(working=True, persistent=False)
@@ -198,6 +223,10 @@ class OpenAIAdapter:
         use_async: bool = True,
         context_mode: str = "auto",
         agent_participant_variable: dict[str, Any] | None = None,
+        # How long the context-pack catalog is reused before a mid-session
+        # refetch (seconds). None (default) turns the refresh off: the catalog is
+        # fetched only when a session opens. 0 refetches every turn.
+        context_pack_catalog_ttl_s: float | None = None,
     ) -> None:
         self.agent_id = agent_id
         # Soft nudge — the Agents SDK is only needed by the recall tool, so
@@ -261,6 +290,9 @@ class OpenAIAdapter:
         # Each owner's most recently written session (owner -> session_id):
         # where a call without session_id goes. Never another owner's session.
         self._last_sessions: dict[str, str] = {}
+        # How long the cached catalog is reused before ``_provider`` refetches
+        # it mid-session (None = only at each session's first turn).
+        self._catalog_ttl_s = validate_catalog_ttl(context_pack_catalog_ttl_s)
 
         # One connection per per-call auth, opened on first use (the token
         # exchange discovers base_url).
@@ -728,9 +760,11 @@ class OpenAIAdapter:
         Mirrors the Claude adapter's ``update_context_pack_list`` so the
         system-instruction block is byte-identical across adapters
         (``[Available context packs]\\n<json>``). An empty server response
-        degrades to the pinned-catalog view so the block and the pack tool
-        agree on which ids are usable this turn.
+        degrades to the pinned-catalog view (so the block and the pack tool
+        agree on which ids are usable) only until the server has returned a
+        non-empty catalog; after that an empty refresh means no packs.
         """
+        catalog = self._catalog
         new_map: dict[str, dict] = {}
         new_pack_versions: dict[str, int] = {}
         for pack in new_context_pack_list.get("contextPacks", []):
@@ -761,20 +795,50 @@ class OpenAIAdapter:
             if isinstance(version, int) and not isinstance(version, bool):
                 entry["version"] = version
                 new_pack_versions[pack_id] = version
+                notice = pack_republished_notice(catalog.versions.get(pack_id), version)
+                if notice:
+                    entry["notice"] = notice
             new_map[pack_id] = entry
-        if not new_map:
+        if new_map:
+            catalog.server_seen = True
+        elif self._pinned_fallback_allowed():
+            # Only before the server has ever listed packs: degrade to the
+            # pinned ids so the block and the tool agree on what is callable.
             new_map = self._build_pinned_catalog()
+        new_ids = set(new_map)
+        catalog.removed = (catalog.removed | (catalog.allowed_ids - new_ids)) - new_ids
         self._publish_catalog(new_map, new_pack_versions)
+
+    def _forget_pack(self, pack_id: str) -> None:
+        """Drop a pack the server reported gone from the cached catalog."""
+        catalog = self._catalog
+        catalog.allowed_ids.discard(pack_id)
+        catalog.versions.pop(pack_id, None)
+        catalog.block = remove_pack_from_catalog(catalog.block, pack_id)
+        catalog.removed.add(pack_id)
+
+    def _catalog_is_stale(self) -> bool:
+        return catalog_is_stale(self._catalog.fetched_at, self._catalog_ttl_s)
+
+    def _pinned_fallback_allowed(self) -> bool:
+        """True while the pinned ids may stand in for the server catalog:
+        only before the server has ever listed packs. After that the server
+        is authoritative, and an empty or unreachable catalog must not
+        re-advertise pinned packs the server dropped."""
+        return not self._catalog.server_seen
 
     def _build_pinned_catalog(self) -> dict[str, dict]:
         """Synthetic catalog from pinned ids — same shape as the server's,
         but with empty ``description``/``dataNeeds`` since those come from
         the server. Used when the server catalog is empty or unreachable so
-        the LLM at least sees which pack ids it can call by name.
+        the LLM at least sees which pack ids it can call by name. Pinned ids
+        the server already reported gone (404/410) are left out, so the
+        block never lists a pack the tool answers ``pack_removed`` for.
         """
         return {
             pid: {"description": "", "dataNeeds": []}
             for pid in self._pinned_valid_pack_ids
+            if pid not in self._catalog.removed
         }
 
     def _publish_catalog(
@@ -826,10 +890,12 @@ class OpenAIAdapter:
         :data:`CONTEXT_PACK_INSTRUCTION` yourself.
 
         Mirrors the Claude adapter's ``UserPromptSubmit`` injection — one
-        pack-list fetch per session, cached for all subsequent turns of
-        that session (independent of the fast-context seed gate used by
-        ``push()``), so one adapter can drive many concurrent sessions and
-        each gets exactly one fetch.
+        pack-list fetch at each session's first turn, plus one on any turn
+        once the cached catalog is older than context_pack_catalog_ttl_s
+        (when set), so packs added, removed, or republished mid-session
+        reach the model and the pack tool. The per-session gate is
+        independent of the fast-context seed gate used by ``push()``, so one
+        adapter can drive many concurrent sessions.
 
         Usage::
 
@@ -845,13 +911,15 @@ class OpenAIAdapter:
                 ),
             )
 
-        A fetch failure (or an empty server catalog) degrades to the
-        pinned view, unless this owner already has a server catalog: if
+        Until the server has returned a non-empty catalog, a fetch failure
+        (or an empty server catalog) degrades to the pinned view: if
         ``make_get_context_pack_tool`` was constructed with
         ``valid_pack_ids``, those ids are surfaced in the block with empty
         description/dataNeeds; otherwise the block is ``{}``. Either way
         the LLM sees the catalog was consulted and the pack tool's allow
-        set matches the block (no silent disagreement). A warning is
+        set matches the block (no silent disagreement). Once the server has
+        listed packs it is authoritative: an empty catalog means no packs,
+        and a later fetch failure keeps the last server view. A warning is
         logged on fetch failure.
 
         If ``auth`` is released (or the adapter closed) after this provider
@@ -910,7 +978,10 @@ class OpenAIAdapter:
             # fast-context seed) so either call order works.
             is_open = session_id not in self._catalog_fetched_sessions
             self._catalog_fetched_sessions.add(session_id)
-            if is_open:
+            if is_open or self._catalog_is_stale():
+                # Set before the fetch: a failed refresh keeps the cached
+                # catalog and waits a full TTL before trying again.
+                catalog.fetched_at = time.monotonic()
                 try:
                     fetched = await conn.retrieval.get_context_pack_list(
                         agent_id=self.agent_id,
@@ -921,15 +992,16 @@ class OpenAIAdapter:
                         "[session=%s]: %s: %s",
                         session_id[:8], type(e).__name__, e,
                     )
-                    # Preserve "server catalog wins once seen": only degrade
-                    # to the pinned view if no prior session has populated
-                    # the allow set. Empty pinned → empty block, tool
-                    # rejects everything.
-                    if not catalog.allowed_ids:
+                    # Server catalog wins once seen: only degrade to the
+                    # pinned view before any fetch has listed packs and
+                    # while nothing else is published. After an empty
+                    # server catalog, keep the empty view.
+                    # Empty pinned → empty block, tool rejects everything.
+                    if self._pinned_fallback_allowed() and not catalog.allowed_ids:
                         self._publish_catalog(self._build_pinned_catalog())
                 else:
                     if fetched is None:  # no catalog: same as a failed fetch
-                        if not catalog.allowed_ids:
+                        if self._pinned_fallback_allowed() and not catalog.allowed_ids:
                             self._publish_catalog(self._build_pinned_catalog())
                     else:
                         self._update_context_pack_list(fetched)
@@ -1139,8 +1211,10 @@ class OpenAIAdapter:
         # Seed the catalog from pinned eagerly so a tools-only integrator
         # (no ``instructions_provider``) still has a working pack tool. A
         # successful server fetch from ``_provider`` overrides it later.
+        # Once the server has listed packs it is authoritative, so a tool
+        # built after an empty refresh doesn't resurrect dropped pinned ids.
         self._pinned_valid_pack_ids = new_pinned
-        if not self._catalog.allowed_ids:
+        if self._pinned_fallback_allowed() and not self._catalog.allowed_ids:
             self._publish_catalog(self._build_pinned_catalog())
 
         @function_tool(
@@ -1233,11 +1307,20 @@ class OpenAIAdapter:
             catalog = adapter._catalog
 
             # Enforce CONTEXT_PACK_VERSION_GUIDANCE at the SDK boundary: when
-            # the model omits ``context_pack_version`` and the catalog has one for this pack, fill it in.
-            if context_pack_version is None:
-                context_pack_version = catalog.versions.get(context_pack_id)
+            # the model omits ``context_pack_version``, or echoes one older
+            # than the cached catalog (a refresh saw a republish), send the
+            # catalog's.
+            context_pack_version = resolve_pack_version(
+                context_pack_version, catalog.versions.get(context_pack_id),
+            )
 
             allowed = catalog.allowed_ids
+            if context_pack_id in catalog.removed:
+                logger.info("[OpenAI] get_context_pack: %r was removed", context_pack_id)
+                return envelope(pack_removed_result(
+                    context_pack_id, allowed - catalog.removed,
+                ))
+
             if context_pack_id not in allowed:
                 logger.info(
                     "[OpenAI] get_context_pack: invalid pack id %r",
@@ -1277,6 +1360,15 @@ class OpenAIAdapter:
                 # Log the full exception server-side; return only its TYPE.
                 # repr(e) can carry request URLs, tokens, or upstream error
                 # text, which must not reach the model.
+                if is_pack_removed_error(e):
+                    logger.info(
+                        "[OpenAI] get_context_pack: %r gone on the server (%s)",
+                        context_pack_id, e.status_code,
+                    )
+                    adapter._forget_pack(context_pack_id)
+                    return envelope(pack_removed_result(
+                        context_pack_id, catalog.allowed_ids - catalog.removed,
+                    ))
                 logger.warning(
                     "[OpenAI] get_context_pack: %r request failed",
                     context_pack_id, exc_info=True,
@@ -1325,11 +1417,7 @@ class OpenAIAdapter:
             logger.info(
                 "[OpenAI] get_context_pack: %r → ok", context_pack_id,
             )
-            return envelope({
-                "status": "ok",
-                "context_pack_id": context_pack_id,
-                "context": payload,
-            })
+            return envelope(pack_ok_result(context_pack_id, payload, context_pack_version))
 
         return get_context_pack
 

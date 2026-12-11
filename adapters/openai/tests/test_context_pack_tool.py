@@ -57,6 +57,8 @@ def _adapter_with_session(mock_async_clients, pack_return=PACK):
     adapter = OpenAIAdapter(
         agent_id="test-agent",
         owner_type="individual",
+        # A TTL is set so the contract harness can force a catalog refresh.
+        context_pack_catalog_ttl_s=900.0,
     )
     mock_async_clients["retrieval"].get_context_pack = AsyncMock(return_value=pack_return)
     return adapter
@@ -89,6 +91,7 @@ class _Harness:
 
     async def load_catalog(self, packs) -> None:
         self.retrieval.get_context_pack_list = AsyncMock(return_value={"contextPacks": packs})
+        self.adapter._catalog.fetched_at = None  # force a refetch past the first turn
         provider = self.adapter.instructions_provider("BASE", self.conversation_id, auth=AUTH)
         await provider(run_context=None, agent=None)
 

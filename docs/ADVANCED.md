@@ -2106,6 +2106,7 @@ pattern as adapter `close()`.
 | `ok` | Use `context` |
 | `not_ready` | Transport / preview failure — fall back; do not retry in a loop |
 | `invalid_pack` | Unknown id — see `valid_pack_ids` |
+| `pack_removed` | Pack withdrawn since the catalog was read — stop calling it; do not answer from its earlier results |
 
 ### 6.3 Identity and concurrency
 

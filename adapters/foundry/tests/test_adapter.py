@@ -12,6 +12,8 @@ from agentic_context_foundry.transformer import RecordTransformer, stream_tool_a
 
 from ._auth import conn_of, ctx_auth, rc, signed_in
 
+_TTL = 900.0  # an explicit refresh interval; the SDK default is None (no refresh)
+
 pytestmark = pytest.mark.usefixtures("offline_prompt")
 
 AUTH = ctx_auth("user@x.com")
@@ -260,6 +262,37 @@ async def test_pack_catalog_refreshes_only_on_session_start() -> None:
     (await rc(adapter, AUTH)).get_context_pack_list.assert_not_awaited()
     assert adapter._pack_catalog.pack_ids == {"PlanRules"}
     await adapter.close()
+
+
+@pytest.mark.asyncio
+async def test_pack_catalog_refreshes_mid_session_once_ttl_expires() -> None:
+    adapter = _adapter(context_pack_catalog_ttl_s=_TTL)
+    (await rc(adapter, AUTH)).get_context_pack_list = AsyncMock(return_value=_pack_payload())
+    await adapter._maybe_inject_context_pack_list(await conn_of(adapter, AUTH), is_open=True)
+    adapter._catalog_fetched_at -= _TTL
+
+    await adapter._maybe_inject_context_pack_list(await conn_of(adapter, AUTH), is_open=False)
+
+    assert (await rc(adapter, AUTH)).get_context_pack_list.await_count == 2
+    await adapter.close()
+
+
+@pytest.mark.asyncio
+async def test_pack_catalog_ttl_opt_out_fetches_only_at_session_open() -> None:
+    adapter = _adapter()
+    (await rc(adapter, AUTH)).get_context_pack_list = AsyncMock(return_value=_pack_payload())
+    await adapter._maybe_inject_context_pack_list(await conn_of(adapter, AUTH), is_open=True)
+    adapter._catalog_fetched_at -= 10 * _TTL
+
+    await adapter._maybe_inject_context_pack_list(await conn_of(adapter, AUTH), is_open=False)
+
+    (await rc(adapter, AUTH)).get_context_pack_list.assert_awaited_once()
+    await adapter.close()
+
+
+def test_pack_catalog_ttl_rejects_negative() -> None:
+    with pytest.raises(ValueError, match="context_pack_catalog_ttl_s"):
+        _adapter(context_pack_catalog_ttl_s=-1)
 
 
 @pytest.mark.asyncio

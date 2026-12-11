@@ -33,6 +33,7 @@ pytest.register_assert_rewrite("context_pack_contract")
 from context_pack_contract import PACK, ContextPackToolContract  # noqa: E402
 
 OWNER = "u@o.com"
+_TTL = 900.0  # an explicit refresh interval; the SDK default is None (no refresh)
 
 
 def _make_adapter(retrieval_client: Any = None, **overrides: Any) -> LangGraphAdapter:
@@ -168,6 +169,83 @@ async def test_empty_catalog_keeps_constructor_fallback() -> None:
     assert adapter._allowed_pack_ids == set()
     assert adapter._allowed_context_pack_list == "[Available context packs]\n{}"
     assert result["status"] == "ok"
+
+
+async def test_empty_refresh_after_server_catalog_does_not_restore_pinned() -> None:
+    client = _mock_retrieval(PACK)
+    client.get_context_pack_list = AsyncMock(return_value={"contextPacks": [
+        {"contextPackId": "Served", "description": "", "version": 1},
+    ]})
+    adapter = _make_adapter(client, context_pack_catalog_ttl_s=_TTL)
+    tool = adapter.make_get_context_pack_tool(["Pinned"])
+    await adapter._maybe_inject_context_pack_list({"messages": []}, conn=adapter.conn, is_open=True)
+
+    # Every pack unpublished: the server catalog stays authoritative.
+    client.get_context_pack_list.return_value = {"contextPacks": []}
+    adapter._catalog_fetched_at -= _TTL
+    await adapter._maybe_inject_context_pack_list({"messages": []}, conn=adapter.conn, is_open=False)
+    client.get_context_pack.reset_mock()
+
+    pinned = await _invoke(tool, sid="ses-1", context_pack_id="Pinned")
+    served = await _invoke(tool, sid="ses-1", context_pack_id="Served")
+
+    assert pinned["status"] == "invalid_pack"
+    assert served["status"] == "pack_removed"
+    assert served["valid_pack_ids"] == []
+    client.get_context_pack.assert_not_awaited()
+
+
+async def test_catalog_refetched_mid_session_once_ttl_expires() -> None:
+    client = _mock_retrieval(PACK)
+    client.get_context_pack_list = AsyncMock(return_value={"contextPacks": [
+        {"contextPackId": "PlanRules", "description": "", "version": 9},
+    ]})
+    adapter = _make_adapter(client, context_pack_catalog_ttl_s=_TTL)
+
+    await adapter._maybe_inject_context_pack_list({"messages": []}, conn=adapter.conn, is_open=True)
+    await adapter._maybe_inject_context_pack_list({"messages": []}, conn=adapter.conn, is_open=False)
+    assert client.get_context_pack_list.await_count == 1
+
+    client.get_context_pack_list.return_value = {"contextPacks": [
+        {"contextPackId": "PlanRules", "description": "", "version": 12},
+    ]}
+    adapter._catalog_fetched_at -= _TTL
+    await adapter._maybe_inject_context_pack_list({"messages": []}, conn=adapter.conn, is_open=False)
+
+    assert client.get_context_pack_list.await_count == 2
+    assert adapter._pack_versions == {"PlanRules": 12}
+
+
+async def test_catalog_ttl_opt_out_fetches_only_at_session_open() -> None:
+    client = _mock_retrieval(PACK)
+    client.get_context_pack_list = AsyncMock(return_value={"contextPacks": [
+        {"contextPackId": "PlanRules", "description": "", "version": 9},
+    ]})
+    adapter = _make_adapter(client)
+
+    await adapter._maybe_inject_context_pack_list({"messages": []}, conn=adapter.conn, is_open=True)
+    adapter._catalog_fetched_at -= 10 * _TTL
+    await adapter._maybe_inject_context_pack_list({"messages": []}, conn=adapter.conn, is_open=False)
+    assert client.get_context_pack_list.await_count == 1
+
+    await adapter._maybe_inject_context_pack_list({"messages": []}, conn=adapter.conn, is_open=True)
+    assert client.get_context_pack_list.await_count == 2
+
+
+async def test_catalog_custom_ttl_controls_refetch() -> None:
+    client = _mock_retrieval(PACK)
+    client.get_context_pack_list = AsyncMock(return_value={"contextPacks": []})
+    adapter = _make_adapter(client, context_pack_catalog_ttl_s=0)
+
+    await adapter._maybe_inject_context_pack_list({"messages": []}, conn=adapter.conn, is_open=True)
+    await adapter._maybe_inject_context_pack_list({"messages": []}, conn=adapter.conn, is_open=False)
+    assert client.get_context_pack_list.await_count == 2
+
+
+@pytest.mark.parametrize("bad", [-1, True, "900"])
+def test_catalog_ttl_rejects_invalid_values(bad: Any) -> None:
+    with pytest.raises(ValueError, match="context_pack_catalog_ttl_s"):
+        _make_adapter(_mock_retrieval(PACK), context_pack_catalog_ttl_s=bad)
 
 
 # ─── Server-side context_pack_instruction (pinned per session + fallback) ──

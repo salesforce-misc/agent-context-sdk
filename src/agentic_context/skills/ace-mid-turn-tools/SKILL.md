@@ -38,3 +38,5 @@ ace.ingest_agent_message(agent_reply, conversation_id)
 | `ok` | Use `context` |
 | `not_ready` | Use conversation context; do not retry repeatedly |
 | `invalid_pack` | Choose from `valid_pack_ids` |
+| `pack_removed` | Stop calling it; do not answer from its earlier results |
+| `version_expired` | Review `latest`; retry with `context_pack_version=latest_version` |

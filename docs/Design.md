@@ -3251,6 +3251,7 @@ ingest_agent_message ──► POST /entries (agent)
 | `ok` | Payload in `context` | Use it |
 | `not_ready` | Transport / preview failure | Use conversation context; do not retry repeatedly |
 | `invalid_pack` | Unknown pack id | Choose from `valid_pack_ids` |
+| `pack_removed` | Pack was withdrawn since the catalog was read (dropped from a refresh, or 404/410) | Stop calling it; do not answer from its earlier results |
 
 Do not pass `owner_id` or `agent_id` into mid-turn tools — identity is
 bound at `start_conversation` / `authenticate` (`call_tool` strips an

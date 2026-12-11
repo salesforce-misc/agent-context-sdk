@@ -5,6 +5,7 @@
 """Unit tests for AgentContextClient (Design.md §8)."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -19,7 +20,10 @@ from agentic_context import (
     allocate_session_id,
 )
 from agentic_context.ace_sdk_tool_specs import TOOL_SPECS
+from agentic_context.client import IngestionError
 from agentic_context.retrieval import CONTEXT_PACK_TIMEOUT_S
+
+_TTL = 900.0  # an explicit refresh interval; the SDK default is None (no refresh)
 
 
 
@@ -417,6 +421,226 @@ def test_invalid_pack_without_http_call() -> None:
         "EmployeeInsurancePreferencesV2",
     }
     retrieval.get_context_pack.assert_not_called()
+
+
+def _expire_catalog(ace: AgentContextClient, cid: str = "ses-1") -> None:
+    ace._catalog_fetched_at[cid] -= _TTL
+
+
+def test_catalog_not_refetched_within_ttl() -> None:
+    ace = AgentContextClient(context_pack_catalog_ttl_s=_TTL)
+    retrieval, _, _, _, _ = _wire(ace)
+    _seed_and_open(ace)
+    ace.get_context_pack("ses-1", "ActiveHealthPlanCoverageV2")
+    retrieval.get_context_pack_list.assert_called_once()
+
+
+def test_catalog_default_never_refetches_mid_conversation() -> None:
+    ace = AgentContextClient()
+    retrieval, _, _, _, _ = _wire(ace)
+    _seed_and_open(ace)
+    ace._catalog_fetched_at["ses-1"] -= 10 * _TTL
+    ace.get_context_pack("ses-1", "ActiveHealthPlanCoverageV2")
+    retrieval.get_context_pack_list.assert_called_once()
+
+
+def test_catalog_ttl_zero_refetches_on_every_pack_call() -> None:
+    ace = AgentContextClient(context_pack_catalog_ttl_s=0)
+    retrieval, _, _, _, _ = _wire(ace)
+    _seed_and_open(ace)
+    ace.get_context_pack("ses-1", "ActiveHealthPlanCoverageV2")
+    ace.get_context_pack("ses-1", "ActiveHealthPlanCoverageV2")
+    assert retrieval.get_context_pack_list.call_count == 3
+
+
+def test_catalog_ttl_rejects_negative() -> None:
+    with pytest.raises(ValueError, match="context_pack_catalog_ttl_s"):
+        AgentContextClient(context_pack_catalog_ttl_s=-1)
+
+
+def test_stale_catalog_refetch_adds_new_pack() -> None:
+    ace = AgentContextClient(context_pack_catalog_ttl_s=_TTL)
+    retrieval, _, _, _, _ = _wire(ace)
+    _seed_and_open(ace)
+    retrieval.get_context_pack_list.return_value = {
+        "contextPacks": [*_DEFAULT_PACKS, {"contextPackId": "NewPack", "description": ""}],
+    }
+    _expire_catalog(ace)
+
+    out = ace.get_context_pack("ses-1", "NewPack")
+
+    assert out["status"] == "ok"
+    assert retrieval.get_context_pack_list.call_count == 2
+    assert '"NewPack"' in ace._pack_catalog_text["ses-1"]
+    assert "NewPack" in ace._seed_payload["ses-1"]["pack_ids"]
+
+
+def test_pack_dropped_from_refreshed_catalog_is_pack_removed() -> None:
+    ace = AgentContextClient(context_pack_catalog_ttl_s=_TTL)
+    retrieval, _, _, _, _ = _wire(ace)
+    _seed_and_open(ace)
+    retrieval.get_context_pack_list.return_value = {"contextPacks": _DEFAULT_PACKS[:1]}
+    _expire_catalog(ace)
+
+    out = ace.get_context_pack("ses-1", "EmployeeInsurancePreferencesV2")
+
+    assert out["status"] == "pack_removed"
+    assert out["conversation_id"] == "ses-1"
+    assert out["valid_pack_ids"] == ["ActiveHealthPlanCoverageV2"]
+    retrieval.get_context_pack.assert_not_called()
+
+    # Relisted on a later refresh → callable again.
+    retrieval.get_context_pack_list.return_value = {"contextPacks": _DEFAULT_PACKS}
+    _expire_catalog(ace)
+    assert ace.get_context_pack("ses-1", "EmployeeInsurancePreferencesV2")["status"] == "ok"
+
+
+def test_failed_catalog_refresh_keeps_cached_catalog() -> None:
+    ace = AgentContextClient(context_pack_catalog_ttl_s=_TTL)
+    retrieval, _, _, _, _ = _wire(ace)
+    _seed_and_open(ace)
+    retrieval.get_context_pack_list.side_effect = RuntimeError("boom")
+    _expire_catalog(ace)
+
+    out = ace.get_context_pack("ses-1", "EmployeeInsurancePreferencesV2")
+    ace.get_context_pack("ses-1", "EmployeeInsurancePreferencesV2")
+
+    assert out["status"] == "ok"
+    # The failed attempt restarts the TTL: one retry per window, not per call.
+    assert retrieval.get_context_pack_list.call_count == 2
+
+
+def _catalog_entries(ace: AgentContextClient, cid: str = "ses-1") -> dict:
+    return json.loads(ace._pack_catalog_text[cid].split("\n", 1)[1])
+
+
+def _versioned(plan: int, claims: int = 3) -> list[dict]:
+    return [
+        {"contextPackId": "PlanRules", "description": "", "version": plan},
+        {"contextPackId": "Claims", "description": "", "version": claims},
+    ]
+
+
+def test_refresh_flags_republished_pack_until_next_refresh() -> None:
+    ace = AgentContextClient(context_pack_catalog_ttl_s=_TTL)
+    retrieval, _, _, _, _ = _wire(ace, packs=_versioned(9))
+    _seed_and_open(ace)
+    assert _catalog_entries(ace)["PlanRules"]["version"] == 9
+    assert "notice" not in _catalog_entries(ace)["PlanRules"]
+
+    retrieval.get_context_pack_list.return_value = {"contextPacks": _versioned(12)}
+    _expire_catalog(ace)
+    ace.get_context_pack("ses-1", "Claims")
+
+    assert "9 -> 12" in _catalog_entries(ace)["PlanRules"]["notice"]
+    assert "notice" not in _catalog_entries(ace)["Claims"]
+    # The reconnect seed carries the same notice.
+    seed = ace._seed_payload["ses-1"]
+    assert "9 -> 12" in seed["pack_catalog"]["PlanRules"]["notice"]
+    assert "9 -> 12" in seed["system_prompt_suffix"]
+
+    _expire_catalog(ace)
+    ace.get_context_pack("ses-1", "Claims")
+    assert "notice" not in _catalog_entries(ace)["PlanRules"]
+
+
+def test_pack_read_pinned_to_catalog_version_and_stamped() -> None:
+    ace = AgentContextClient()
+    retrieval, _, _, _, _ = _wire(ace, packs=[
+        *_versioned(12), {"contextPackId": "Unversioned", "description": ""},
+    ])
+    _seed_and_open(ace)
+
+    # Model omitted the version (or echoed an older one): the SDK pins to 12.
+    omitted = ace.get_context_pack("ses-1", "PlanRules")
+    older = ace.call_tool(
+        "ace_get_context_pack", {"context_pack_id": "PlanRules", "context_pack_version": 9},
+    )
+    unversioned = ace.get_context_pack("ses-1", "Unversioned")
+
+    assert omitted["status"] == "ok"
+    assert omitted["context_pack_version"] == 12
+    assert omitted["conversation_id"] == "ses-1"
+    assert omitted["context"] == {"rows": [1]}
+    assert older["context_pack_version"] == 12
+    pins = [c.kwargs.get("context_pack_version") for c in retrieval.get_context_pack.call_args_list]
+    assert pins == [12, 12, None]
+    assert "context_pack_version" not in unversioned
+
+
+def test_version_expired_patches_cached_version() -> None:
+    ace = AgentContextClient()
+    retrieval, _, _, _, _ = _wire(ace, packs=_versioned(9))
+    _seed_and_open(ace)
+    retrieval.get_context_pack.return_value = {
+        "userContext": [{"sourceType": "contextPack", "entry": "id: PlanRules\nversion: 12"}],
+    }
+
+    out = ace.get_context_pack("ses-1", "PlanRules")
+
+    assert out["status"] == "version_expired"
+    assert out["conversation_id"] == "ses-1"
+    assert out["requested_version"] == 9
+    assert out["latest_version"] == 12
+    assert _catalog_entries(ace)["PlanRules"]["version"] == 12
+    assert ace._seed_payload["ses-1"]["pack_catalog"]["PlanRules"]["version"] == 12
+
+    retrieval.get_context_pack.return_value = {"rows": [2]}
+    retry = ace.get_context_pack("ses-1", "PlanRules")
+    assert retry["status"] == "ok"
+    assert retry["context_pack_version"] == 12
+    assert retrieval.get_context_pack.call_args.kwargs["context_pack_version"] == 12
+
+
+@pytest.mark.parametrize("status_code", [404, 410])
+def test_pack_gone_on_server_maps_to_pack_removed(status_code: int) -> None:
+    ace = AgentContextClient()
+    retrieval, _, _, _, _ = _wire(
+        ace, get_pack_side_effect=IngestionError(status_code, "not found"),
+    )
+    _seed_and_open(ace)
+
+    first = ace.get_context_pack("ses-1", "EmployeeInsurancePreferencesV2")
+    second = ace.get_context_pack("ses-1", "EmployeeInsurancePreferencesV2")
+
+    assert first["status"] == "pack_removed"
+    assert first["valid_pack_ids"] == ["ActiveHealthPlanCoverageV2"]
+    assert second["status"] == "pack_removed"
+    retrieval.get_context_pack.assert_called_once()
+    assert '"EmployeeInsurancePreferencesV2"' not in ace._pack_catalog_text["ses-1"]
+
+
+def test_reconnect_after_pack_gone_does_not_advertise_removed_pack() -> None:
+    ace = AgentContextClient()
+    _wire(ace, get_pack_side_effect=IngestionError(404, "not found"))
+    first = ace.start_conversation(conversation_id="ses-1", title="t")
+    assert "EmployeeInsurancePreferencesV2" in first["pack_ids"]
+
+    assert ace.get_context_pack("ses-1", "EmployeeInsurancePreferencesV2")["status"] == "pack_removed"
+    again = ace.start_conversation(conversation_id="ses-1")
+
+    assert again["already_open"] is True
+    assert again["pack_ids"] == ["ActiveHealthPlanCoverageV2"]
+    assert set(again["pack_catalog"]) == {"ActiveHealthPlanCoverageV2"}
+    for text in (again["pack_catalog_text"], again["system_prompt_suffix"]):
+        assert '"EmployeeInsurancePreferencesV2"' not in text
+        assert '"ActiveHealthPlanCoverageV2"' in text
+
+
+def test_reconnect_after_catalog_refresh_reflects_new_catalog() -> None:
+    ace = AgentContextClient(context_pack_catalog_ttl_s=_TTL)
+    retrieval, _, _, _, _ = _wire(ace)
+    ace.start_conversation(conversation_id="ses-1", title="t")
+    retrieval.get_context_pack_list.return_value = {"contextPacks": _DEFAULT_PACKS[:1]}
+    _expire_catalog(ace)
+    ace.get_context_pack("ses-1", "ActiveHealthPlanCoverageV2")
+
+    again = ace.start_conversation(conversation_id="ses-1")
+
+    assert again["pack_ids"] == ["ActiveHealthPlanCoverageV2"]
+    assert set(again["pack_catalog"]) == {"ActiveHealthPlanCoverageV2"}
+    assert '"EmployeeInsurancePreferencesV2"' not in again["pack_catalog_text"]
+    assert '"EmployeeInsurancePreferencesV2"' not in again["system_prompt_suffix"]
 
 
 def test_pack_id_alias_and_context_pack_id() -> None:

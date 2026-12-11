@@ -103,6 +103,7 @@ import asyncio
 import inspect
 import json
 import logging
+import math
 import threading
 import time
 from collections import OrderedDict
@@ -138,7 +139,11 @@ the new dataNeeds to your plan: if they still cover what you need, retry
 when it is an integer, or omit `context_pack_version` when `latest_version` is
 null and treat the next result as the new baseline. If the new dataNeeds no
 longer cover your plan, tell the user which piece is no longer available. Do
-NOT loop — retry at most once per turn."""
+NOT loop — retry at most once per turn. Each "ok" result carries the
+`context_pack_version` it was read at. If the catalog now lists a higher
+`version` for a pack than an earlier result of yours (the entry then also
+carries a `notice`), that earlier result is out of date: call the pack again
+before answering from it."""
 
 # get_context_pack(context_pack_id, params) tool built on top of
 # :meth:`get_context_pack`. It is the shared source of truth used by every
@@ -174,12 +179,15 @@ not be loaded because a parameter was missing. Do not pass the session owner
 unless a listed parameter asks for it.
 
 If the call returns status "invalid_pack", use "valid_pack_ids" and each pack's
-description to choose the next pack.
+description to choose the next pack. If it returns status "pack_removed", the
+pack was withdrawn: stop calling it, and do not answer from anything it returned
+earlier in the conversation.
 
-FETCH ONCE, THEN REUSE — a pack's content does not change from one turn to the
-next, so once you have pulled a pack in this conversation keep answering from
-what it returned. Re-call a pack only when you need a data need the earlier pull
-did not return, or when you now have a parameter value that was missing. Combine
+FETCH ONCE, THEN REUSE — once you have pulled a pack in this conversation keep
+answering from what it returned. Re-call a pack only when the catalog lists a
+higher `version` for it than your earlier result's `context_pack_version` (the
+pack was republished), when you need a data need the earlier pull did not
+return, or when you now have a parameter value that was missing. Combine
 every parameter into a SINGLE call per pack per turn.
 
 """ + CONTEXT_PACK_VERSION_GUIDANCE
@@ -264,6 +272,192 @@ def patch_pack_version_in_catalog(
     else:
         entry.pop("version", None)
     return f"{CONTEXT_PACK_LIST_MARKER}\n{json.dumps(entries)}"
+
+
+def validate_catalog_ttl(value: Any) -> float | None:
+    """Check a ``context_pack_catalog_ttl_s`` constructor argument.
+
+    ``None`` (the constructors' default) turns the mid-session refresh off:
+    the catalog is fetched only when a session opens. A number is how many
+    seconds a fetched catalog is reused before a mid-session refetch; ``0``
+    refetches on every turn. Packs can be added, removed, or republished while
+    a session is live, so set this on long sessions that must see those changes.
+
+    ``nan`` and ``inf`` are rejected: neither compares ``< 0``, but with
+    either the catalog never goes stale, silently turning the refresh off.
+    """
+    if value is None:
+        return None
+    ttl: float | None = None
+    if not isinstance(value, bool) and isinstance(value, (int, float)):
+        try:
+            ttl = float(value)
+        except OverflowError:  # an int too large for a float
+            ttl = None
+    if ttl is None or not math.isfinite(ttl) or ttl < 0:
+        raise ValueError(
+            "context_pack_catalog_ttl_s must be None or a finite number >= 0; "
+            f"got {value!r}"
+        )
+    return ttl
+
+
+def catalog_is_stale(fetched_at: float | None, ttl_s: float | None) -> bool:
+    """True when a cached catalog is due for a mid-session refetch.
+
+    ``fetched_at`` is the ``time.monotonic()`` of the last fetch attempt.
+    Always False when ``ttl_s`` is None (refresh opted out).
+    """
+    if ttl_s is None:
+        return False
+    return fetched_at is None or time.monotonic() - fetched_at >= ttl_s
+
+
+def pack_republished_notice(previous: int | None, current: int | None) -> str | None:
+    """Catalog-entry ``notice`` for a pack whose version went up on a refresh.
+
+    The notice rides inside the catalog entry, so the model sees it whichever
+    instruction text (server-published or bundled) is active. It lasts until
+    the next refresh, which no longer sees a bump.
+    """
+    if previous is None or current is None or current <= previous:
+        return None
+    return (
+        f"Republished (version {previous} -> {current}) since this catalog was "
+        "last read. Results from earlier get_context_pack calls for this pack "
+        "are out of date; call it again before answering from them."
+    )
+
+
+def parse_context_pack_catalog(
+    payload: dict[str, Any],
+    previous_versions: dict[str, int] | None = None,
+) -> tuple[set[str], str, dict[str, int]]:
+    """Turn a ``get_context_pack_list`` response into adapter catalog state.
+
+    Returns ``(pack_ids, catalog_block, pack_versions)``: the allowed ids, the
+    rendered ``[Available context packs]`` block the model reads, and the
+    pack-id -> version map the pack tool pins calls to.
+
+    ``version`` is surfaced only when it is an int. ``null`` means the server
+    has no revision for the pack, and bool is an int subclass, so both are
+    left out. Leaking null/bool into the block would satisfy the "entry
+    includes a `version`" condition in CONTEXT_PACK_VERSION_GUIDANCE and make
+    the model echo a value the SDK would then reject.
+
+    ``previous_versions`` is the pack-id -> version map from the last fetch; a
+    pack whose version went up gets a ``notice`` (see
+    :func:`pack_republished_notice`).
+    """
+    previous_versions = previous_versions or {}
+    entries: dict[str, dict[str, Any]] = {}
+    versions: dict[str, int] = {}
+    for pack in payload["contextPacks"]:
+        pack_id = pack["contextPackId"]
+        entry: dict[str, Any] = {
+            "description": pack["description"],
+            "dataNeeds": [
+                {
+                    "name": need["name"],
+                    "dataNeedDescription": need.get("description") or "",
+                    "parameters": need.get("parameters") or [],
+                }
+                for need in pack.get("dataNeeds") or []
+            ],
+        }
+        version = pack.get("version")
+        if isinstance(version, int) and not isinstance(version, bool):
+            entry["version"] = version
+            versions[pack_id] = version
+            notice = pack_republished_notice(previous_versions.get(pack_id), version)
+            if notice:
+                entry["notice"] = notice
+        entries[pack_id] = entry
+    return set(entries), f"{CONTEXT_PACK_LIST_MARKER}\n{json.dumps(entries)}", versions
+
+
+def remove_pack_from_catalog(catalog_block: str, pack_id: str) -> str:
+    """Drop ``pack_id`` from a rendered ``[Available context packs]`` block.
+
+    Returns the input unchanged when the block is malformed or does not carry
+    ``pack_id``, matching :func:`patch_pack_version_in_catalog`.
+    """
+    marker, sep, blob = catalog_block.partition("\n")
+    if not sep or marker != CONTEXT_PACK_LIST_MARKER:
+        return catalog_block
+    try:
+        entries = json.loads(blob)
+    except (json.JSONDecodeError, ValueError):
+        return catalog_block
+    if not isinstance(entries, dict) or pack_id not in entries:
+        return catalog_block
+    del entries[pack_id]
+    return f"{CONTEXT_PACK_LIST_MARKER}\n{json.dumps(entries)}"
+
+
+def resolve_pack_version(requested: int | None, known: int | None) -> int | None:
+    """Pick the ``context_pack_version`` to send on a pack call.
+
+    ``known`` is the newest version the SDK has seen for the pack, from the
+    latest catalog fetch or a ``version_expired`` reply. It wins when the model
+    omitted the version or sent an older one, which happens when the model
+    copies the version from its own earlier tool call instead of the refreshed
+    catalog. Without this, every republish costs a ``version_expired`` round
+    trip even though the SDK already knows the current version.
+    """
+    if known is None:
+        return requested
+    if requested is None or requested < known:
+        return known
+    return requested
+
+
+def pack_ok_result(pack_id: str, payload: Any, version: int | None) -> dict[str, Any]:
+    """Tool result for a successful pack read.
+
+    Carries the ``context_pack_version`` the read was pinned to, so the result
+    in the conversation history says which revision it holds. The model
+    compares that with the catalog's ``version`` to decide whether to re-fetch
+    after a republish. Left out for an unpinned read.
+    """
+    result: dict[str, Any] = {"status": "ok", "context_pack_id": pack_id}
+    if version is not None:
+        result["context_pack_version"] = version
+    result["context"] = payload
+    return result
+
+
+# Statuses a pack POST returns when the pack no longer exists for this agent.
+_PACK_REMOVED_STATUSES = frozenset({404, 410})
+
+
+def is_pack_removed_error(exc: BaseException) -> bool:
+    """True when a pack POST failed because the pack is gone (404 / 410)."""
+    return isinstance(exc, IngestionError) and exc.status_code in _PACK_REMOVED_STATUSES
+
+
+def pack_removed_result(
+    pack_id: str, valid_pack_ids: set[str], **extra: Any,
+) -> dict[str, Any]:
+    """Tool result for a pack that was deleted or deactivated mid-session.
+
+    Distinct from ``invalid_pack`` (an id the model made up): this pack existed,
+    so the model may already be holding results from it. ``extra`` carries
+    adapter-specific fields such as ``conversation_id``.
+    """
+    valid = sorted(valid_pack_ids)
+    return {
+        "status": "pack_removed",
+        **extra,
+        "context_pack_id": pack_id,
+        "valid_pack_ids": valid,
+        "message": (
+            f"'{pack_id}' is no longer available to this agent. Do not call it "
+            "again, and do not answer from results it returned earlier in this "
+            "conversation. Valid pack ids: "
+            f"{', '.join(valid) or '(none)'}."
+        ),
+    }
 
 
 # A pack POST is a DEEP fetch that fans out across multiple slow data sources, so
