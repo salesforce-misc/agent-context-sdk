@@ -189,7 +189,7 @@ async def create_conversation(
             )
             print(f"POST {base_url}/api/v1/agentic/conversations")
             print(f"conversationId: {conversation_id}")
-            print(f"status: 200")
+            print("status: 200")
             print(f"body: {json.dumps(resp)}")
         except IngestionError as e:
             print(f"POST {base_url}/api/v1/agentic/conversations")

@@ -1282,7 +1282,7 @@ async def test_no_override_leaves_instruction_untouched():
 
     await cb(make_ctx("s-plain"), req)
 
-    assert req.config.system_instruction == f"AGENT PROMPT\n\n[Available context packs]\n{{}}"
+    assert req.config.system_instruction == "AGENT PROMPT\n\n[Available context packs]\n{}"
 
 
 # ── Constructor: no credentials, no owner ─────────────────────────────────────
@@ -1652,7 +1652,7 @@ async def test_per_conversation_override_does_not_leak_to_other_sessions():
     req = make_llm_request_with_config("BASE")
     await cb(make_ctx("s-other-manual"), req)
 
-    assert req.config.system_instruction == f"BASE\n\n[Available context packs]\n{{}}"
+    assert req.config.system_instruction == "BASE\n\n[Available context packs]\n{}"
 
 
 # ── deterministic event_ids (stable across replay) ────────────────────────────
@@ -2021,7 +2021,7 @@ async def test_context_pack_list_fetch_failure_degrades_silently():
 
     await cb(make_ctx("s-pack-fail"), req)  # must not raise
 
-    assert req.config.system_instruction == f"BASE PROMPT\n\n[Available context packs]\n{{}}"
+    assert req.config.system_instruction == "BASE PROMPT\n\n[Available context packs]\n{}"
     assert adapter._pack_catalog.ids == set()
 
 
@@ -2052,4 +2052,4 @@ async def test_context_pack_list_no_retrieval_client_is_noop():
 
     await cb(make_ctx("s-pack-none"), req)  # must not raise
 
-    assert req.config.system_instruction == f"BASE PROMPT\n\n[Available context packs]\n{{}}"
+    assert req.config.system_instruction == "BASE PROMPT\n\n[Available context packs]\n{}"

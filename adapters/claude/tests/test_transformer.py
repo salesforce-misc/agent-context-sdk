@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from agentic_context_claude.transformer import RecordTransformer, FILTERED_TOOLS
+from agentic_context_claude.transformer import RecordTransformer
 
 FIXTURES = Path(__file__).parent / "fixtures"
 

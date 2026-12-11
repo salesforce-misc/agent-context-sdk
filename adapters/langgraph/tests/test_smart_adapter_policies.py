@@ -24,7 +24,6 @@ import respx
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 
-from agentic_context import AsyncIngestionClient
 from agentic_context_langgraph import (
     ContextPolicy,
     EveryTurnPolicy,

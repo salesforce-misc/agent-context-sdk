@@ -22,14 +22,12 @@ What's under test at the SDK layer:
 from __future__ import annotations
 
 import httpx
-import pytest
 import respx
 from agentic_context import AsyncRetrievalClient
 from langchain_core.messages import SystemMessage
 
 from agentic_context_langgraph import make_context_node
 from agentic_context_langgraph.retrieval_normalize import (
-    context_to_system_message,
     format_context_block,
 )
 

@@ -5,11 +5,8 @@
 """Tests for TranscriptParser."""
 from __future__ import annotations
 
-import json
-import os
 from pathlib import Path
 
-import pytest
 
 from agentic_context_claude.parser import TranscriptParser
 

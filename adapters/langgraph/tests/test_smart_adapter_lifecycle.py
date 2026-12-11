@@ -176,7 +176,6 @@ async def test_stream_calls_get_context_on_first_call(respx_mock):
     captured: list[list[Any]] = []
     adapter = LangGraphAdapter(graph=_build_recording_graph(captured), **_conn_kwargs())
     async with adapter:
-        post_call_count_before = 0  # placeholder; respx exposes call counts directly.
         async for _ in adapter.stream({"messages": [("human", "hi")]}, "ses-1", auth=AUTH):
             pass
 

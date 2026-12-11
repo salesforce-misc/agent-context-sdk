@@ -18,6 +18,8 @@ env/
 .ruff_cache/
 .coverage
 htmlcov/
+pytest_report.xml
+coverage.xml
 
 # IDE
 .vscode/

@@ -9,7 +9,6 @@ Fixed defaults that work for production Beacon ingestion.
 from __future__ import annotations
 
 import random
-import time
 
 import httpx
 

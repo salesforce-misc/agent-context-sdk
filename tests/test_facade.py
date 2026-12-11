@@ -18,7 +18,6 @@ framework SDK to be installed:
 from __future__ import annotations
 
 import builtins
-import importlib
 
 import pytest
 
