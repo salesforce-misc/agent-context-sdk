@@ -6,7 +6,9 @@
 #
 # Each push gets the next minor version (0.8.0, 0.9.0, 0.10.0, ...), computed
 # from the vX.Y.Z git tags by ci/version.py, stamped into the build only (never
-# committed), and recorded as a new tag. Re-running a workflow for an
+# committed), and recorded as a new tag. Once PyPI accepts it, a GitHub
+# Release is created for the tag, with that version's CHANGELOG.md section
+# followed by the generated list of commits. Re-running a workflow for an
 # already-tagged commit reuses its version, so a failed publish can simply be
 # re-run.
 #
@@ -37,6 +39,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write # push the release tag
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -50,10 +54,12 @@ jobs:
         run: python -m pip install --upgrade pip build twine
 
       - name: Compute and stamp version
+        id: version
         run: |
           version=$(python ci/version.py next --bump minor)
           echo "Release version: ${version}"
           echo "RELEASE_VERSION=${version}" >> "$GITHUB_ENV"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
           python ci/version.py stamp "${version}"
 
       - name: Build sdist + wheel
@@ -114,3 +120,27 @@ jobs:
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           skip-existing: true
+
+  github-release:
+    needs: [build, publish-pypi]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the GitHub Release
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          tag="v${VERSION}"
+          if gh release view "${tag}" >/dev/null 2>&1; then
+            echo "Release ${tag} already exists; not re-creating"
+            exit 0
+          fi
+          # This version's CHANGELOG.md section (empty if there is none).
+          awk -v h="## [${VERSION}]" 'index($0, h) == 1 {f=1; next} /^## \[/ {f=0} f' \
+            CHANGELOG.md > notes.md
+          gh release create "${tag}" --verify-tag --title "${tag}" \
+            --notes-file notes.md --generate-notes

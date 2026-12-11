@@ -5,6 +5,13 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-11
+
+### Docs — check the installed version
+- The Quickstart shows how to find the installed version: `pip show
+  agent-context-sdk`, or `agentic_context.__version__` from Python. Every
+  adapter module reports the same version as the core.
+
 ## [0.9.0] - 2026-12-11
 
 ### Added — context lineage through AttributeText
