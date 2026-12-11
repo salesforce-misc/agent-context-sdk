@@ -30,6 +30,30 @@ agent frameworks themselves are not bundled. Install the one your agent runs on:
 Every adapter imports from the top-level package, for example
 `from agentic_context import ClaudeAdapter`.
 
+### Check the installed version
+
+The adapters ship in the same package as the core, so they always share its
+version. To see which version you have:
+
+```bash
+pip show agent-context-sdk
+```
+
+Or from Python, for example to log it at startup:
+
+```python
+import agentic_context
+
+print(agentic_context.__version__)  # e.g. 0.9.0
+```
+
+Each adapter module reports the same value, so
+`agentic_context_claude.__version__` (or `agentic_context_langgraph`,
+`agentic_context_adk`, `agentic_context_openai`, `agentic_context_foundry`)
+always equals `agentic_context.__version__`. Include it when you report an
+issue, and compare it with the [CHANGELOG](../CHANGELOG.md) to see what your
+version contains.
+
 ## Credentials
 
 The SDK signs in through a Salesforce Connected App. Adapters hold no

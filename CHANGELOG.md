@@ -5,6 +5,23 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-11
+
+### Added — context lineage through AttributeText
+- Instrumented hosts can attach a content-free `LineageEvent` to a Trace
+  `Record` (new `Record.lineage` field). The SDK writes it under
+  `ace.context_lineage` in the entry's `variable.AttributeText`, keeping any
+  attributes already there. Only typed metadata and hashes are sent, never
+  message content.
+- A lineage record is sent with a stable entry id derived from the event id
+  and revision, so retrying the same event does not write a new entry. Other
+  records are unchanged (their `event_id` is still not sent).
+- `AgentContextClient.ingest_lineage(event, interaction_id=..., observed_at=...)`
+  records a lineage step in an open conversation. `observe_model_admission`
+  and `observe_model_citations` in `agentic_context.lineage` build events from
+  the serialized model request and its finalized JSON output.
+- See [`docs/ATTRIBUTETEXT_LINEAGE.md`](docs/ATTRIBUTETEXT_LINEAGE.md).
+
 ### Changed — AgentContextClient is stable
 - `AgentContextClient` is now part of the semver-committed public surface. It
   was preview in 0.7.0. `allocate_session_id` stays preview.
@@ -51,6 +68,46 @@ follows [Semantic Versioning](https://semver.org/).
 - `docs/QUICKSTART.md` examples are self-contained: a shared `my_auth.py`
   (with `ContextAuth` or `UserContextAuth`), a complete script per framework,
   and a complete `AgentContextClient` example for other runtimes.
+
+### Added — opt-in mid-session refresh of the context-pack catalog
+- Every adapter (LangGraph, Claude, Google ADK, OpenAI, Foundry) fetches
+  `GET /api/v1/agentic/runtime-context-packs` at a session's first turn.
+  Pass `context_pack_catalog_ttl_s=<seconds>` to also refetch it on any turn
+  once the cached copy is that old, so packs added, removed, or republished
+  during a long session reach the model. `AgentContextClient` accepts the
+  same argument and refreshes its per-conversation catalog the same way,
+  checked on each `get_context_pack` call.
+- The default is `None`: no mid-session refresh, the catalog is fetched only
+  when a session opens (unchanged behaviour). `0` refetches every turn. A
+  negative or non-numeric value raises `ValueError`. A failed refetch keeps
+  the cached catalog and waits a full interval before trying again.
+- The version a refresh reports now updates pack calls: when the model omits
+  `context_pack_version` or echoes one older than the cached catalog's, the
+  adapter sends the catalog's version (before, only an omitted version was
+  filled in).
+- New tool status `pack_removed`: returned for a pack that an earlier catalog
+  listed but a refresh no longer does, or that Beacon answers with 404/410.
+  The pack is dropped from the cached catalog and allowlist, and
+  `CONTEXT_PACK_INSTRUCTION` tells the model to stop calling it and not to
+  answer from its earlier results. A pack that reappears in a later catalog
+  is callable again.
+- The model now re-fetches a republished pack instead of answering from the
+  old result in its history. An `ok` pack result carries the
+  `context_pack_version` it was read at; a refresh that sees a pack's version
+  go up adds a `notice` to that catalog entry (until the next refresh); and
+  `CONTEXT_PACK_INSTRUCTION` / `CONTEXT_PACK_VERSION_GUIDANCE` say to call a
+  pack again when the catalog lists a higher `version` than the earlier
+  result's. Otherwise FETCH ONCE, THEN REUSE is unchanged.
+
+## [0.8.0] - 2026-12-09
+
+### Changed — one version for every package
+- Each release's version comes from the repository's `vX.Y.Z` tags and is
+  stamped into the build. The adapter packages now re-export the core
+  `__version__`, so `agentic_context_langgraph.__version__` (and the other
+  adapters') always equals `agentic_context.__version__`.
+
+## [0.7.0] - 2026-12-09
 
 ### Changed — one adapter, per-call auth for every user (breaking)
 - **No credentials on any adapter constructor.** Claude, OpenAI, LangGraph,
@@ -142,38 +199,6 @@ follows [Semantic Versioning](https://semver.org/).
 - Google ADK: the `session_manager=` and `retrieval_client=` constructor
   kwargs, together with the `agent_participant_variable` +
   `session_manager` conflict check.
-
-### Added — opt-in mid-session refresh of the context-pack catalog
-- Every adapter (LangGraph, Claude, Google ADK, OpenAI, Foundry) fetches
-  `GET /api/v1/agentic/runtime-context-packs` at a session's first turn.
-  Pass `context_pack_catalog_ttl_s=<seconds>` to also refetch it on any turn
-  once the cached copy is that old, so packs added, removed, or republished
-  during a long session reach the model. `AgentContextClient` accepts the
-  same argument and refreshes its per-conversation catalog the same way,
-  checked on each `get_context_pack` call.
-- The default is `None`: no mid-session refresh, the catalog is fetched only
-  when a session opens (unchanged behaviour). `0` refetches every turn. A
-  negative or non-numeric value raises `ValueError`. A failed refetch keeps
-  the cached catalog and waits a full interval before trying again.
-- The version a refresh reports now updates pack calls: when the model omits
-  `context_pack_version` or echoes one older than the cached catalog's, the
-  adapter sends the catalog's version (before, only an omitted version was
-  filled in).
-- New tool status `pack_removed`: returned for a pack that an earlier catalog
-  listed but a refresh no longer does, or that Beacon answers with 404/410.
-  The pack is dropped from the cached catalog and allowlist, and
-  `CONTEXT_PACK_INSTRUCTION` tells the model to stop calling it and not to
-  answer from its earlier results. A pack that reappears in a later catalog
-  is callable again.
-- The model now re-fetches a republished pack instead of answering from the
-  old result in its history. An `ok` pack result carries the
-  `context_pack_version` it was read at; a refresh that sees a pack's version
-  go up adds a `notice` to that catalog entry (until the next refresh); and
-  `CONTEXT_PACK_INSTRUCTION` / `CONTEXT_PACK_VERSION_GUIDANCE` say to call a
-  pack again when the catalog lists a higher `version` than the earlier
-  result's. Otherwise FETCH ONCE, THEN REUSE is unchanged.
-
-## [0.7.0]
 
 ### Changed — packaging
 - The distribution is now `agent-context-sdk` (`pip install agent-context-sdk`).
